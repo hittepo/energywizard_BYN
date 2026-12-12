@@ -747,7 +747,7 @@ async function renderOversikt() {
         </div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
           <input type="email" id="planneremail" placeholder="din@epost.se" style="padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);min-width:190px">
-          <button class="icobtn" id="plannerregbtn" style="font-weight:700;background:var(--acc);color:#fff;border-color:var(--acc)">Aktivera gratis</button>
+          <button class="icobtn" id="plannerregbtn" style="font-weight:700;background:var(--acc);color:#04251c;border-color:var(--acc)">Aktivera gratis</button>
           <button class="icobtn" id="plannerdismiss">Visa inte igen</button>
         </div>
       </div>
@@ -4422,7 +4422,7 @@ async function renderOm() {
         <b>✨ Aktivera molnoptimeraren gratis (öppen beta)</b>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:8px">
           <input type="email" id="omplanneremail" placeholder="din@epost.se" style="padding:7px 10px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--fg);min-width:200px">
-          <button class="icobtn" id="omplannerbtn" style="font-weight:700;background:var(--acc);color:#fff;border-color:var(--acc)">Aktivera gratis</button>
+          <button class="icobtn" id="omplannerbtn" style="font-weight:700;background:var(--acc);color:#04251c;border-color:var(--acc)">Aktivera gratis</button>
         </div>
         <div id="omplannermsg" class="note" style="margin-top:6px"></div>
       </div>`;

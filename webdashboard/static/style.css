@@ -10,8 +10,8 @@
   --r:18px; --r-sm:12px; --sidebar-w:252px; --shadow:0 10px 30px -14px rgba(0,0,0,.55);
   color-scheme: dark;
 }
-@media (prefers-color-scheme: light) { :root:not([data-theme]) { --bg:#f1f4fa; --card:rgba(255,255,255,.86); --card2:#fff; --line:rgba(15,23,42,.09); --txt:#0f172a; --mut:#5b6b85; --acc:#0ea57f; --acc2:#0284c7; --shadow:0 10px 26px -16px rgba(15,23,42,.18); color-scheme: light; } }
-:root[data-theme=light] { --bg:#f1f4fa; --card:rgba(255,255,255,.86); --card2:#fff; --line:rgba(15,23,42,.09); --txt:#0f172a; --mut:#5b6b85; --acc:#0ea57f; --acc2:#0284c7; --shadow:0 10px 26px -16px rgba(15,23,42,.18); color-scheme: light; }
+@media (prefers-color-scheme: light) { :root:not([data-theme]) { --bg:#f1f4fa; --card:rgba(255,255,255,.86); --card2:#fff; --line:rgba(15,23,42,.09); --txt:#0f172a; --mut:#5b6b85; --acc:#067a5c; --acc2:#0369a1; --warn:#b45309; --bad:#b91c1c; --shadow:0 10px 26px -16px rgba(15,23,42,.18); color-scheme: light; } }
+:root[data-theme=light] { --bg:#f1f4fa; --card:rgba(255,255,255,.86); --card2:#fff; --line:rgba(15,23,42,.09); --txt:#0f172a; --mut:#5b6b85; --acc:#067a5c; --acc2:#0369a1; --warn:#b45309; --bad:#b91c1c; --shadow:0 10px 26px -16px rgba(15,23,42,.18); color-scheme: light; }
 :root[data-theme=dark] { --bg:#070b14; --card:rgba(255,255,255,.055); --card2:rgba(255,255,255,.09); --line:rgba(255,255,255,.10); --txt:#f3f6fb; --mut:#8e9bb5; --acc:#22d3a0; --acc2:#38bdf8; --shadow:0 10px 30px -14px rgba(0,0,0,.55); color-scheme: dark; }
 
 * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -63,7 +63,7 @@ html[data-ambient][data-tod=night] body { background: radial-gradient(1100px 620
 .sidebar { grid-area:side; border-right:1px solid var(--line); background:var(--card); padding:16px 12px; display:flex; flex-direction:column; gap:3px; overflow-y:auto; }
 .navgroup { margin:14px 8px 2px; font-size:.68rem; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--mut); }
 .navgroup:first-child { margin-top:0; }
-.navitem { display:flex; align-items:center; gap:11px; padding:10px 13px; border-radius:var(--r-sm); color:var(--mut); cursor:pointer; font-size:.91rem; font-weight:500; border:none; background:none; text-align:left; width:100%; font-family:inherit; position:relative; transition:background .15s, color .15s; }
+.navitem { display:flex; align-items:center; gap:11px; min-height:44px; padding:10px 13px; border-radius:var(--r-sm); color:var(--mut); cursor:pointer; font-size:.91rem; font-weight:500; border:none; background:none; text-align:left; width:100%; font-family:inherit; position:relative; transition:background .15s, color .15s; }
 .navitem:hover { background:var(--line); color:var(--txt); }
 .navitem.on { background:linear-gradient(90deg, rgba(34,211,160,.16), rgba(34,211,160,.04)); color:var(--acc); font-weight:700; }
 .navitem.on::before { content:""; position:absolute; left:-12px; top:8px; bottom:8px; width:3px; border-radius:3px; background:var(--acc); }
@@ -73,9 +73,9 @@ main > *:first-child { animation:fadeUp .3s ease both; }
 .card .heat-pump-readings { margin-top:4px; font-size:1rem; }
 .card { background:var(--card); border:1px solid var(--line); border-radius:var(--r); padding:20px; box-shadow:var(--shadow); animation:fadeUp .3s ease both; transition:border-color .15s, transform .15s; }
 details.ov-details { margin-bottom:16px; }
-details.ov-details > summary { cursor:pointer; font-weight:700; padding:4px 0 8px; }
+details.ov-details > summary { cursor:pointer; font-weight:700; padding:4px 0 8px; min-height:44px; display:flex; align-items:center; }
 .card h2 { margin:0 0 6px; font-size:1.02rem; font-weight:700; } .card .note { color:var(--mut); font-size:.85rem; line-height:1.5; }
-.icobtn { display:inline-flex; align-items:center; gap:6px; place-items:center; min-width:38px; height:38px; padding:0 14px; border-radius:var(--r-sm); border:1px solid var(--line); background:var(--card2); color:var(--txt); font-size:.85rem; font-weight:600; cursor:pointer; transition:transform .12s, border-color .12s, background .12s; }
+.icobtn { display:inline-flex; align-items:center; gap:6px; place-items:center; min-width:44px; min-height:44px; height:44px; padding:0 14px; border-radius:var(--r-sm); border:1px solid var(--line); background:var(--card2); color:var(--txt); font-size:.85rem; font-weight:600; cursor:pointer; transition:transform .12s, border-color .12s, background .12s; }
 .icobtn:hover { border-color:rgba(34,211,160,.4); transform:translateY(-1px); }
 .icobtn:active { transform:translateY(0); }
 .placeholder { color:var(--mut); font-size:.9rem; padding:46px 20px; text-align:center; border:1px dashed var(--line); border-radius:var(--r); }
@@ -129,7 +129,7 @@ details.ov-details > summary { cursor:pointer; font-weight:700; padding:4px 0 8p
 
 #toast { position:fixed; left:50%; bottom:28px; transform:translate(-50%,16px); background:#111a2e; color:#fff; padding:11px 18px; border-radius:14px; opacity:0; transition:.22s; pointer-events:none; max-width:min(90vw,420px); border:1px solid var(--line); z-index:9; font-size:.9rem; box-shadow:var(--shadow); }
 #toast.show { opacity:1; transform:translate(-50%,0); }
-.seg { display:inline-flex; gap:6px; border-radius:var(--r-sm); } .seg button { min-height:36px; border-radius:10px; border:1px solid var(--line); background:var(--card2); color:var(--txt); font-size:.84rem; font-weight:600; padding:0 12px; cursor:pointer; } .seg button.on { border-color:var(--acc); color:var(--acc); background:rgba(34,211,160,.12); }
+.seg { display:inline-flex; gap:6px; border-radius:var(--r-sm); } .seg button { min-height:44px; border-radius:10px; border:1px solid var(--line); background:var(--card2); color:var(--txt); font-size:.84rem; font-weight:600; padding:0 12px; cursor:pointer; } .seg button.on { border-color:var(--acc); color:var(--acc); background:rgba(34,211,160,.12); }
 .seg button[disabled], .togglerow.dim, .row-disabled { opacity:.45; pointer-events:none; }
 .numfield { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }          /* radbryts i stället för att klippas på smala skärmar */
 @media (max-width:480px) { .numfield input[type=number] { width:76px; } .numfield input.hhmm { width:5.6em; } }
@@ -193,7 +193,7 @@ select:disabled, input:disabled, textarea:disabled { opacity:.55; cursor:not-all
 input[type=number] { font-variant-numeric:tabular-nums; }
 
 input[type=checkbox]:not(.switch input), input[type=radio] {
-  -webkit-appearance:none; appearance:none; flex:none; width:20px; height:20px; margin:0; cursor:pointer;
+  -webkit-appearance:none; appearance:none; flex:none; width:24px; height:24px; margin:0; cursor:pointer;
   border:1.5px solid color-mix(in srgb, var(--mut) 70%, transparent); border-radius:6px; background:var(--card2);
   display:inline-grid; place-content:center; vertical-align:middle; transition:background .15s, border-color .15s, box-shadow .15s;
 }
@@ -210,10 +210,16 @@ input[type=range] { accent-color:var(--acc); }
 
 /* #774: fyra grupper på Inställningar. Raden stannar kvar när innehållet scrollar. */
 .setnav { position:sticky; top:0; z-index:2; display:flex; gap:8px; flex-wrap:wrap; margin:0 0 8px; padding:10px 0 12px; background:var(--bg); }
-.setnavbtn { min-height:40px; padding:0 14px; border-radius:999px; border:1px solid var(--line); background:var(--card); color:var(--txt); font:inherit; font-size:.88rem; font-weight:650; cursor:pointer; }
+.setnavbtn { min-height:44px; padding:0 14px; border-radius:999px; border:1px solid var(--line); background:var(--card); color:var(--txt); font:inherit; font-size:.88rem; font-weight:650; cursor:pointer; }
 .setnavbtn.on { border-color:var(--acc); color:var(--acc); background:rgba(34,211,160,.12); }
 .setgroup { scroll-margin-top:64px; }
 .sethead { margin:6px 0 12px; font-size:.72rem; font-weight:700; letter-spacing:.06em; text-transform:uppercase; color:var(--mut); }
 
 /* Mobil: lugnare rubriktext och luft i översikten (2026-11-20, Emil: för stor text, tajt) */
 @media (max-width:560px) { .dhead { font-size:.98rem !important; line-height:1.4; } main .card { padding:16px; } main .card + .card { margin-top:14px; } }
+
+/* Ljust tema: avstängd switch synlig mot ljus bakgrund (AA-genomlysning) */
+@media (prefers-color-scheme: light) { :root:not([data-theme]) .switch .slider { background:rgba(15,23,42,.28); } }
+:root[data-theme=light] .switch .slider { background:rgba(15,23,42,.28); }
+:root[data-theme=light] .switch input:checked + .slider { background:var(--acc); }
+@media (prefers-color-scheme: light) { :root:not([data-theme]) .switch input:checked + .slider { background:var(--acc); } }

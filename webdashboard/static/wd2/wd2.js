@@ -54,9 +54,14 @@
     const head = groups.length > 1;
     const nav = $("sidebar");
     nav.innerHTML = groups.map((g) => (head ? `<div class="navgroup">${E(g.name)}</div>` : "") + g.pages.map((p) => navItem(p, currentPage)).join("")).join("")
-      + `<div class="sub"><a href="./">${ico("back")}<span>Klassisk vy (wd)</span></a>`
+      + `<div class="sub"><a class="w2-sub-mobile" href="mobile/">${ico("phone")}<span>Mobilappen</span></a>`
+      + `<button type="button" class="w2-sub-mobile w2-sub-btn" id="w2-themebtn">${ico("moon")}<span>Växla tema</span></button>`
+      + `<button type="button" class="w2-sub-mobile w2-sub-btn" id="w2-logoutbtn">${ico("out")}<span>Logga ut</span></button>`
+      + `<a href="./">${ico("back")}<span>Klassisk vy (wd)</span></a>`
       + `<a href="${typeof SPONSOR_URL !== "undefined" ? SPONSOR_URL : "https://github.com/sponsors/murre87"}" target="_blank" rel="noopener"><span>Sponsra EnergyWizard</span></a></div>`;
     nav.querySelectorAll(".navitem[data-page]").forEach((b) => (b.onclick = () => openPage(b.dataset.page)));
+    const wt = $("w2-themebtn"); if (wt) wt.onclick = () => toggleTheme();
+    const wl = $("w2-logoutbtn"); if (wl) wl.onclick = () => $("logoutbtn").click();
     renderBnav();
   };
 
@@ -109,14 +114,28 @@
   }
   let theme = null; try { theme = localStorage.getItem("ew_wd2_theme"); } catch (e) { /* privat läge */ }
   applyTheme(theme);
-  $("themebtn").onclick = () => {
+  function toggleTheme() {
     const cur = document.documentElement.getAttribute("data-theme") || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
     theme = cur === "dark" ? "light" : "dark";
     try { localStorage.setItem("ew_wd2_theme", theme); } catch (e) { /* */ }
     applyTheme(theme);
-  };
+  }
+  $("themebtn").onclick = toggleTheme;
   $("logoutbtn").innerHTML = ico("out") + "<span>Logga ut</span>";
+  $("logoutbtn").setAttribute("aria-label", "Logga ut");
+  const mobA = document.querySelector('.topbar a[href="mobile/"]');
+  if (mobA) mobA.setAttribute("aria-label", "Mobilappen");
+  // Header A (mobil): titel + temperaturpill + en ⋯-knapp som öppnar Mer-menyn,
+  // där mobilapp/tema/logga ut bor med textetiketter (se renderSidebar).
+  const moreBtn = document.createElement("button");
+  moreBtn.type = "button";
+  moreBtn.id = "w2-morebtn";
+  moreBtn.className = "icobtn w2-morebtn";
+  moreBtn.setAttribute("aria-label", "Fler åtgärder");
+  moreBtn.innerHTML = ico("more");
+  moreBtn.onclick = () => { $("sidebar").classList.toggle("open"); $("sidebarbackdrop").classList.toggle("open"); };
   const topbar = document.querySelector(".topbar");
+  if (topbar) topbar.appendChild(moreBtn);
   const hdrTemps = document.createElement("div");
   hdrTemps.id = "w2-temps";
   hdrTemps.className = "w2-hdr-temps";
@@ -168,15 +187,21 @@
     wrap.innerHTML = head + kpiHtml(d, sav, jour, cons, unit) + `<div class="w2-two"><div class="card"><h2>Huset just nu</h2><div id="w2house">${flow && flow.ok ? houseSvg(flow, d) : `<div class="note">Ingen flödesdata just nu.</div>`}</div></div><div class="card"><h2>Följer enheterna planen idag?</h2>${deviceHtml(jour)}</div></div>`;
     if (card) { card.replaceWith(wrap); } else main.prepend(wrap);
     const savSlot = $("savingsslot");
-    const statusEl = wrap.querySelector(".w2-status");
-    if (savSlot && statusEl) {
+    const kpisEl = wrap.querySelector(".w2-kpis");
+    if (savSlot && kpisEl) {
       savSlot.style.marginBottom = "16px";
-      statusEl.insertAdjacentElement("afterend", savSlot);
+      kpisEl.insertAdjacentElement("afterend", savSlot);
       const numEl = savSlot.querySelector("#savnum");
       if (numEl && typeof renderOdometer === "function") renderOdometer(numEl, numEl.dataset.val, "savingsslot", true);
       const numEl2 = savSlot.querySelector("#savnum2");
       if (numEl2 && typeof renderOdometer === "function") renderOdometer(numEl2, numEl2.dataset.val, "savingsslot_total", true);
     }
+    // Promo/nudge-banners (app, moln, mätare, innegivare) efter hus/följsamhet så de
+    // inte begraver status+KPI på första skärmen. Larm/skuggläge/uppdatering stannar överst.
+    const twoEl = wrap.querySelector(".w2-two");
+    if (twoEl) ["androidpromoslot", "plannerslot", "meterslot", "indoorslot"].forEach((id) => {
+      const s = $(id); if (s) twoEl.insertAdjacentElement("afterend", s);
+    });
     const slot = $("w2top");
     slot.querySelectorAll("[data-rcpt]").forEach((b) => (b.onclick = () => {
       const r = $("rc-" + b.dataset.rcpt); if (r) r.hidden = !r.hidden;
