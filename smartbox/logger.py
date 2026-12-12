@@ -67,6 +67,30 @@ def _is_lock_contention(e) -> bool:
     så att det går att simulera i tester."""
     return e.__class__.__name__ == "LockNotAvailable" or getattr(e, "sqlstate", None) == "55P03"
 
+def _is_undefined_column(e) -> bool:
+    """En kolumn som koden skriver saknas i sensor_log (sqlstate 42703)."""
+    return e.__class__.__name__ == "UndefinedColumn" or getattr(e, "sqlstate", None) == "42703"
+
+
+# Migreringen i init_log_db körs bara vid start, i en enda transaktion. Föll den (t.ex. LockNotAvailable när webben
+# läste sensor_log under uppgraderingen) saknades nya kolumner tills nästa omstart, och 1-minutsloggen föll varje
+# minut med UndefinedColumn (hgw_running, 2026-12-12). log_status kör därför om migreringen, högst var 10:e minut.
+SCHEMA_RETRY_S = 600
+_schema_retry_at = 0.0
+
+
+def _heal_schema(now: float | None = None) -> bool:
+    """Kör om migreringen om det inte gjorts nyss. True om ett nytt försök gjordes."""
+    global _schema_retry_at
+    import time as _time
+    now = _time.time() if now is None else now
+    if now < _schema_retry_at:
+        return False
+    _schema_retry_at = now + SCHEMA_RETRY_S
+    init_log_db()
+    return True
+
+
 def init_log_db():
     try:
         with get_db() as conn:
@@ -237,7 +261,12 @@ def init_log_db():
             conn.commit()
         print("🗄️ Databas: sensor_log är redo.")
     except Exception as e:
-        print(f"❌ Kunde inte initiera sensor_log: {e}")
+        if _is_lock_contention(e):
+            # Drift, inte programfel: log_status kör om migreringen om en kolumn saknas.
+            print(f"⚠️ sensor_log: databasen upptagen av en annan transaktion, migreringen görs om när loggningen "
+                  f"behöver den ({e.__class__.__name__}).")
+        else:
+            print(f"❌ Kunde inte initiera sensor_log: {e}")
 
     # Separat transaktion för device_log så den inte påverkas av fel ovan
     try:
@@ -572,6 +601,9 @@ def log_status(
             # #788: samma låskonkurrens kan träffa själva INSERT:en (någon annans DDL på sensor_log).
             # Drift, inte programfel - hoppa över minuten, nästa försöker igen.
             print("⚠️ Databasen upptagen av en annan transaktion – hoppar över 1-minutsloggen den här minuten.")
+        elif _is_undefined_column(e) and _heal_schema():
+            # Migreringen vid start föll: kör om den, nästa minut loggas med kolumnen på plats.
+            print(f"⚠️ 1-minutsloggen: en kolumn saknades i sensor_log, kör om migreringen ({e.__class__.__name__}).")
         else:
             print(f"❌ Fel vid loggning till databas: {e}")
 

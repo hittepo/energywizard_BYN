@@ -1,0 +1,1 @@
+- **Minutloggen läker sig själv när en kolumn saknas.** Avbröts databasens uppgradering vid start, till exempel för att webben läste historiken samtidigt, föll 1-minutsloggen varje minut fram till nästa omstart. Nu görs uppgraderingen om automatiskt.
