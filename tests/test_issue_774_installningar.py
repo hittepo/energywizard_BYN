@@ -50,7 +50,7 @@ def test_installningar_har_fyra_grupper_och_status_ligger_pa_system():
     assert 'currentPage !== "system"' in system
     css = (ROOT / "webdashboard/static/style.css").read_text()
     assert ".setnav { position:sticky;" in css
-    assert ".setnavbtn { min-height:40px;" in css
+    assert ".setnavbtn { min-height:44px;" in css
     assert NOTE in js
 
 
