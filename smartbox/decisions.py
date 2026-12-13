@@ -346,7 +346,8 @@ def calculate_ev_charge_plan(now, ev_schedule, car_data, cfg):
         if ph == '3':
             return 3
         p_str = car_data.get(f'{cid}_phases')
-        return 3 if p_str is None or any(x in str(p_str) for x in ['Three', '3', 'auto', 'Auto']) else 1
+        p = ev_power.phase_count(p_str)
+        return 3 if p is None else p
 
     cars = {}
     for cid in car_ids:

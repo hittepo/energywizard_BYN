@@ -84,6 +84,7 @@ evs:
         status: sensor.carport_status
         circuit_limit: sensor.carport_dynamisk_kretsbegransning   # #385: lastbalanseringens gräns (Equalizer)
         online: binary_sensor.carport_online
+        phases: sensor.carport_faslage   # 2026-12-13: single/three/auto; utan den minns drivrutinen senast satta läget
 
 heat_pump:
   enabled: true

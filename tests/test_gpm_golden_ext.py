@@ -31,6 +31,23 @@ def _normaliserad_solrad(step):
     return out
 
 
+def _utan_fas_tillbaka_3fas(st, g, w):
+    """2026-12-13 (avsiktlig ändring, Emil: rätta det): en bil som kan växla fas ställs tillbaka till 3-fas så fort ingen
+    solladdning pågår, även när den är inkopplad och vill ladda (förut bara när ingen bil ville ladda, så Carport blev kvar
+    på 1-fas hela natten). Facit gjordes före det. I ett varv där Teslan stod på 1-fas och nu får ett byte till 3-fas tas
+    just bytet och dess loggrad bort ur jämförelsen; motorn minns inget av bytet, så allt annat måste stämma exakt."""
+    import ev_power
+    if not (g.get("tesla_set_phases") == 3 and w.get("tesla_set_phases") is None and ev_power.phase_count(st.get("tesla_phases")) == 1):
+        return g, w
+    g = dict(g)
+    g["tesla_set_phases"] = None
+    if isinstance(g.get("ev"), dict) and isinstance(g["ev"].get("tesla"), dict):
+        g["ev"] = {**g["ev"], "tesla": {**g["ev"]["tesla"], "set_phases": None}}
+    if isinstance(g.get("log"), list):
+        g["log"] = [l for l in g["log"] if not (isinstance(l, str) and "Återställer Tesla till 3-fas" in l)]
+    return g, w
+
+
 @pytest.fixture(scope="module")
 def decisions():
     return ext.run()
@@ -63,12 +80,14 @@ def test_the_decisions_are_exactly_the_recorded_ones(decisions):
     with gzip.open(FIX, "rt", encoding="utf-8") as f:
         want = json.load(f)
     assert len(decisions) == len(want) == ext.N
+    states = ext.scenarios()
     for si, (got_seq, want_seq) in enumerate(zip(decisions, want)):
         for k, (g, w) in enumerate(zip(got_seq, want_seq)):
             # Private space-heating metadata is covered by the lab threshold tests.
             decision = _normaliserad_solrad({key: value for key, value in g.items() if key != "space_heat_price_high"})
             w = _normaliserad_solrad(w)
             decision, w = _normaliserad_spa_859(decision, w)
+            decision, w = _utan_fas_tillbaka_3fas(states[si][k] if k < len(states[si]) else {}, decision, w)
             assert decision == w, f"scenario {si} steg {k}: {sorted(set(decision) ^ set(w)) or [x for x in decision if decision[x] != w.get(x)][:3]}"
 
 

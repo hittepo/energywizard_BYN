@@ -2,20 +2,70 @@
 
 Bara den generella delen av värden används (läsa state, skicka en HA-tjänst): märkeskunskapen (tjänstenamn, fasströmsattribut, fasläget
 som inte går att läsa tillbaka) bor här, hos drivrutinen. homeassistant.py har tunna vidarekopplingar med de gamla namnen."""
+import json
+import os
+
 import requests
 
 from drivers.host import homeassistant as ha
 
 # Fasläge: HA:s Easee-integration (0.9.74, efter HA-uppdateringen 2026-10-14) har inga select-entiteter längre (select.*_allowed_charging_phases finns inte),
-# så fasläget går inte att läsa. Vi minns det senast satta värdet per laddare; utan minne (efter omstart) returneras None (okänt).
+# så fasläget går inte att läsa utan sensorn sensor.*_faslage (avstängd som standard). Vi minns det senast satta värdet per laddare.
+# 2026-12-13: minnet sparas också på disk. Förut nollades det vid varje omstart av Core; då var fasläget okänt, motorn ställde
+# aldrig tillbaka 3-fas efter solladdningen och nattens planerade laddning gick på 1-fas (2,3 kW i stället för 11).
 _PHASE_STATE: dict = {}
+_PHASE_LOADED = False
+
+
+def phase_count(value):
+    """Fasläget som 1, 3 eller None (okänt), oavsett form: "1"/"3", minnets "SinglePhase"/"ThreePhase" och Easee-sensorns
+    (sensor.*_faslage) "single"/"three"/"auto" i valfria versaler. "auto" = laddboxen väljer själv, räknas som 3."""
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if s in ("1", "1.0") or "single" in s or s.startswith(("1_", "1-", "1 ")):
+        return 1
+    if s in ("3", "3.0") or "three" in s or "auto" in s or s.startswith(("3_", "3-", "3 ")):
+        return 3
+    return None
+
+
+def _phase_path():
+    return os.environ.get("EW_EASEE_PHASE_STATE_PATH") or os.path.join(
+        os.path.dirname(os.environ.get("EW_SETTINGS_PATH", "/data/energywizard.json")), "easee-phase-state.json")
+
+
+def _load_phase_state():
+    global _PHASE_LOADED
+    if _PHASE_LOADED:
+        return
+    _PHASE_LOADED = True
+    try:
+        with open(_phase_path()) as f:
+            saved = json.load(f)
+        for cid, val in (saved or {}).items():
+            if phase_count(val) is not None:
+                _PHASE_STATE.setdefault(str(cid), val)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _save_phase_state():
+    try:
+        path = _phase_path()
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(_PHASE_STATE, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass                                  # utan skrivbar datakatalog (t.ex. tester) gäller minnet i RAM som förut
 
 
 def read_charger(entities: dict, charger_id: str | None = None):
     try:
         result = {}
         for key, entity in entities.items():
-            if key in ("status", "reason_no_current"):
+            if key in ("status", "reason_no_current", "phases"):   # fasläget är text (single/three/auto)
                 result[key] = ha._get_raw_state(entity)
             else:
                 result[key] = ha._get_numeric_state(entity)
@@ -64,11 +114,20 @@ def read_charger(entities: dict, charger_id: str | None = None):
             "status":          result.get("status"),
             "online":          bool(result.get("online")),
             "reason_no_current": result.get("reason_no_current"),
-            "phases":          ha._get_raw_state(entities.get("phases")) or _PHASE_STATE.get(charger_id)   # per laddbox
+            "phases":          _read_phases(entities.get("phases"), charger_id)   # per laddbox
         }
     except Exception as e:
         ha.report_failure(f"HA: Fel vid läsning av laddare: {e}", e)
         return None
+
+
+def _read_phases(entity, charger_id):
+    """Fassensorn om den finns och säger något begripligt, annars det senast satta läget (även efter omstart)."""
+    raw = ha._get_raw_state(entity) if entity else None
+    if phase_count(raw) is not None:
+        return raw
+    _load_phase_state()
+    return _PHASE_STATE.get(charger_id)
 
 
 def set_dynamic_limit(charger_id: str, ampere: int, reason: str = None):
@@ -100,7 +159,9 @@ def set_phases(charger_id: str, phases: int):
     mode = "3_phase" if phases == 3 else "1_phase"
     try:
         ha.post_service("easee/set_charger_phase_mode", {"charger_id": charger_id, "phase_mode": mode}, 10)
+        _load_phase_state()
         _PHASE_STATE[charger_id] = "ThreePhase" if phases == 3 else "SinglePhase"
+        _save_phase_state()
         print(f"⚡ Easee ({charger_id}): Fasläge satt till {phases}-fas (tjänst, {mode}).")
         return True
     except Exception as e:

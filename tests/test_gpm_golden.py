@@ -51,6 +51,23 @@ def _okänt_fasläge_först(states, k, diff):
     return "tesla_set_phases" in diff and diff["tesla_set_phases"][1] is None and not st.get("tesla_phases")
 
 
+def _utan_fas_tillbaka_3fas(st, g, w):
+    """2026-12-13 (avsiktlig ändring, Emil: rätta det): en bil som kan växla fas ställs tillbaka till 3-fas så fort ingen
+    solladdning pågår, även när den är inkopplad och vill ladda (förut bara när ingen bil ville ladda, så Carport blev kvar
+    på 1-fas hela natten). Facit gjordes före det. I ett varv där Teslan stod på 1-fas och nu får ett byte till 3-fas tas
+    just bytet och dess loggrad bort ur jämförelsen; motorn minns inget av bytet, så allt annat måste stämma exakt."""
+    import ev_power
+    if not (g.get("tesla_set_phases") == 3 and w.get("tesla_set_phases") is None and ev_power.phase_count(st.get("tesla_phases")) == 1):
+        return g, w
+    g = dict(g)
+    g["tesla_set_phases"] = None
+    if isinstance(g.get("ev"), dict) and isinstance(g["ev"].get("tesla"), dict):
+        g["ev"] = {**g["ev"], "tesla": {**g["ev"]["tesla"], "set_phases": None}}
+    if isinstance(g.get("log"), list):
+        g["log"] = [l for l in g["log"] if not (isinstance(l, str) and "Återställer Tesla till 3-fas" in l)]
+    return g, w
+
+
 def _utan_borvarde(step):
     """#517 (2026-11-20, avsiktlig ändring): kompressorlåsets loggrad bär nu börvärdet som beställdes ("…, börvärde 22.0 °C").
     Facit gjordes före det, så den tillagda delen jämförs inte; resten av raden och allt annat måste stämma exakt."""
@@ -134,6 +151,7 @@ def test_samma_beslut_som_fore_ombyggnaden(monkeypatch):
             g = {kk: vv for kk, vv in g.items() if kk in e}         # nya nycklar får finnas, gamla måste stämma
             g, e = _normaliserad_solrad(_utan_borvarde(g)), _normaliserad_solrad(_utan_borvarde(e))
             g, e = _normaliserad_spa_859(g, e)
+            g, e = _utan_fas_tillbaka_3fas(states[i][k] if k < len(states[i]) else {}, g, e)
             if g != e and not heat_free and _laset_respekterar(g, {kk for kk in set(g) | set(e) if g.get(kk) != e.get(kk)}):
                 heat_free = True
             if heat_free:

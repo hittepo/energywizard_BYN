@@ -22,6 +22,22 @@ def _pos(value):
     return v if v > 0 else 0.0
 
 
+def phase_count(value):
+    """Laddboxens fasläge som 1, 3 eller None (okänt).
+
+    Tar allt som förekommer: heltal, "1"/"3", drivrutinens minne "SinglePhase"/"ThreePhase" och Easee-sensorns
+    (sensor.*_faslage) "single"/"three"/"auto" - oavsett versaler. "auto" = laddboxen får välja själv och räknas som 3.
+    2026-12-13: jämförelsen var skiftlägeskänslig ('Single' in ...), så sensorns "single" lästes aldrig som 1-fas."""
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if s in ("1", "1.0") or "single" in s or s.startswith(("1_", "1-", "1 ")):
+        return 1
+    if s in ("3", "3.0") or "three" in s or "auto" in s or s.startswith(("3_", "3-", "3 ")):
+        return 3
+    return None
+
+
 def kw_per_amp(max_charge_kw, max_a, phases):
     """kW per ampere (laddarens gräns per fas)."""
     p, a = _pos(max_charge_kw), _pos(max_a)

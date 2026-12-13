@@ -726,9 +726,8 @@ class GlobalPriorityManager:
                     if solar_needs[car_id]:
                         fixed = specs[car_id]["phases"]
                         target_phases_for_car = 1 if fixed == "1" else 3 if fixed == "3" else target_phases
-                        if phases_str:
-                            current_phases = 3 if any(x in str(phases_str) for x in ['Three', '3', 'auto', 'Auto']) else 1
-                        else:
+                        current_phases = ev_power.phase_count(phases_str)
+                        if current_phases is None:
                             # Okänt fasläge (Easee går inte att läsa; minnet nollas vid omstart): räkna med 3 faser för en bil
                             # som kan ladda 3-fas, så att 1-fasström aldrig ges till en laddbox som i själva verket kör 3-fas.
                             # 2026-11-15: 19 A "1-fas" blev 11 A x 3 faser = 7,6 kW på 4,4 kW sol -> nätköp.
@@ -778,14 +777,21 @@ class GlobalPriorityManager:
             self.ev_solar_charge_active = False
             self.ev_solar_phase_pause = False  # FIX #16: ingen sol-laddning -> rensa pausflaggan
 
-            # 1-fasbilar ska alltid vara på 1-fas; bilar som kan växla återställs till 3-fas
+        # 1-fasbilar ska alltid vara på 1-fas; bilar som kan växla återställs till 3-fas så fort ingen solladdning pågår.
+        # 2026-12-13: återställningen låg i else-grenen till "någon bil vill solladda", som är sann så fort en bil är inkopplad
+        # och inte full - även på natten. Efter solladdningen 5 och 7 dec blev Carport därför kvar på 1-fas, nattens planerade
+        # laddning fick ~2,3 kW i stället för 11 och resten laddades dagtid till dubbla priset. Fasläget läses nu också
+        # skiftlägesokänsligt (Easee-sensorn säger "single"). Med en bil som vill ladda väntar 3-fas-återställningen ut
+        # kontaktorskyddet (15 min efter solladdningens senaste fasbyte), så att ett moln inte ger fram-och-tillbaka-byten.
+        if not self.ev_solar_charge_active:
+            _switch_ok = not self.last_global_phase_switch or (now - self.last_global_phase_switch).total_seconds() >= 15 * 60
             for c in car_ids:
-                # ChargerDriver permits integer phase counts; HA also supplies
-                # numeric strings and labels such as SinglePhase/ThreePhase.
-                _ph = str(state.get(f'{c}_phases') or '')
-                if specs[c]["phases"] == "1" and ('Three' in _ph or _ph == '3'):
+                if actions.get(f"{c}_set_phases"):
+                    continue
+                _ph = ev_power.phase_count(state.get(f'{c}_phases'))
+                if specs[c]["phases"] == "1" and _ph == 3 and not any(solar_needs.values()):   # som förut
                     actions[f"{c}_set_phases"] = 1
-                elif specs[c]["phases"] != "1" and ('Single' in _ph or _ph == '1'):
+                elif specs[c]["phases"] != "1" and _ph == 1 and (_switch_ok or not any(solar_needs.values())):
                     actions[f"{c}_set_phases"] = 3
                     actions["log"].append(f"☀️ Prio 3.5 (SOLAR EV): Ingen sol-laddning aktiv. Återställer {specs[c]['name']} till 3-fas.")
 
@@ -877,7 +883,7 @@ class GlobalPriorityManager:
                                     return 1
                                 if specs[c]["phases"] == "3":
                                     return 3
-                                return 3 if any(x in str(state.get(f'{c}_phases')) for x in ['Three', '3', 'auto', 'Auto']) else 1
+                                return ev_power.phase_count(state.get(f'{c}_phases')) or 1   # okänt: som förut (1)
                             planned = {c: (ev_power.amps_for_kw(kw[c], specs[c].get("max_charge_kw"), specs[c]["max_a"], _ph(c)) if kw[c] > 0 else 0) for c in car_ids}
                             planned_amps = sum(planned.values())
 
@@ -1618,8 +1624,7 @@ class GlobalPriorityManager:
                 actions["log"].append(f"⚡ Prio 11.5 (MANUELL EV): {car_id.capitalize()} tvingas till {force_amps}A. Ignorerar effektvakt och scheman.")
                 force_phase = state.get(f'{car_id}_force_phases', 0)
                 if force_phase in [1, 3]:
-                    _cur = str(state.get(f'{car_id}_phases', ''))
-                    _cur_ph = 3 if any(x in _cur for x in ['Three', '3']) else 1
+                    _cur_ph = ev_power.phase_count(state.get(f'{car_id}_phases')) or 1
                     if _cur_ph != force_phase:  # begär fasbyte BARA om det faktiskt skiljer (annars loop → laddaren fastnar på 0A)
                         actions[f"{car_id}_set_phases"] = force_phase
 
