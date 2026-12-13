@@ -1,11 +1,11 @@
 {
- "updated": "2026-12-12",
+ "updated": "2026-12-13",
  "installations": 92,
  "equipment": {
   "heatpump": [
    {
     "name": "NIBE",
-    "n": 17
+    "n": 19
    },
    {
     "name": "Thermia",
@@ -44,15 +44,15 @@
     "n": 7
    },
    {
+    "name": "Huawei",
+    "n": 4
+   },
+   {
     "name": "GoodWe",
     "n": 3
    },
    {
     "name": "Growatt",
-    "n": 3
-   },
-   {
-    "name": "Huawei",
     "n": 3
    },
    {
@@ -72,19 +72,11 @@
     "n": 2
    },
    {
-    "name": "FoxESS",
-    "n": 1
-   },
-   {
     "name": "Fronius",
     "n": 1
    },
    {
     "name": "Hypontech",
-    "n": 1
-   },
-   {
-    "name": "SAJ",
     "n": 1
    }
   ],
@@ -92,6 +84,10 @@
    {
     "name": "Sungrow",
     "n": 6
+   },
+   {
+    "name": "Huawei",
+    "n": 4
    },
    {
     "name": "Growatt",
@@ -104,10 +100,6 @@
    {
     "name": "Victron",
     "n": 3
-   },
-   {
-    "name": "Huawei",
-    "n": 2
    },
    {
     "name": "SolaX",
@@ -144,19 +136,19 @@
     "n": 17
    },
    {
+    "name": "Zaptec",
+    "n": 6
+   },
+   {
     "name": "Charge Amps",
     "n": 4
    },
    {
-    "name": "Wallbox",
-    "n": 3
-   },
-   {
-    "name": "Zaptec",
-    "n": 3
-   },
-   {
     "name": "Garo",
+    "n": 2
+   },
+   {
+    "name": "Wallbox",
     "n": 2
    },
    {
@@ -179,14 +171,14 @@
    },
    {
     "name": "Volkswagen",
+    "n": 8
+   },
+   {
+    "name": "Volvo",
     "n": 7
    },
    {
     "name": "Kia",
-    "n": 6
-   },
-   {
-    "name": "Volvo",
     "n": 5
    },
    {
@@ -206,6 +198,14 @@
     "n": 2
    },
    {
+    "name": "Polestar",
+    "n": 2
+   },
+   {
+    "name": "Audi",
+    "n": 1
+   },
+   {
     "name": "Cupra",
     "n": 1
    },
@@ -215,10 +215,6 @@
    },
    {
     "name": "Mazda",
-    "n": 1
-   },
-   {
-    "name": "Polestar",
     "n": 1
    },
    {
@@ -233,7 +229,7 @@
   "meter": [
    {
     "name": "Tibber",
-    "n": 24
+    "n": 25
    },
    {
     "name": "HomeWizard",
