@@ -1,5 +1,5 @@
 name: "EnergyWizard"
-version: "1.2.287"
+version: "1.2.288"
 image: "ghcr.io/murre87/energywizard"
 slug: "smartbox"
 description: "Minut-för-minut styrning av elbil, värmepump, solcellsexport, spabad och huvudsäkring efter spotpriset - helt via Home Assistants egna entiteter."

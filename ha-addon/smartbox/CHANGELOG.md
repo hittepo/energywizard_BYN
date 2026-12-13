@@ -2,6 +2,9 @@
 
 ❤️ EnergyWizard är gratis och öppet. Om det sparar pengar hemma hos dig kan du hålla det så med en sponsring (runt 10 USD i månaden räcker långt): https://github.com/sponsors/murre87
 
+## 1.2.288 (2026-12-13)
+- **Laddboxen går tillbaka till 3-fas efter solladdningen.** Förut blev en laddbox som solladdningen ställt på 1-fas kvar där så länge bilen var inkopplad, och nattens planerade laddning gick då på ungefär en tredjedel av effekten och fick fortsätta dagtid till högre pris. Nu ställs den tillbaka till 3-fas så fort solladdningen slutat, fasläget läses rätt från Easees fassensor (som säger "single"/"three") och det senast satta läget minns även efter en omstart.
+
 ## 1.2.287 (2026-12-12)
 - **Minutloggen läker sig själv när en kolumn saknas.** Avbröts databasens uppgradering vid start, till exempel för att webben läste historiken samtidigt, föll 1-minutsloggen varje minut fram till nästa omstart. Nu görs uppgraderingen om automatiskt.
 
