@@ -42,6 +42,15 @@
     <h2>Nytt i december 2026</h2>
     <div class="grid cols-2">
       <div class="card">
+        <h3>🧠 MPC-styrning av värmen – live och bevisad</h3>
+        <div class="note">Modellbaserad prediktiv kontroll (MPC) planerar värmen framåt i stället för att reagera i efterhand: en modell av hur huset tar upp och släpper värme, väderprognos och elpriser timme för timme ger ett värmeschema som förvärmer på billiga timmar inför kylan och håller igen när solen ändå ska värma. MPC kör live i mitt eget hus sedan december 2026 – med <b>noll timmar tillsatsvärme trots många minusgrader</b>.</div>
+        <img src="mpc-energywizard.webp" alt="EnergyWizard MPC: huset planerar värmen efter temperatur, elpris och väderprognos" style="max-width:100%; border-radius:8px; margin-top:12px;" loading="lazy">
+      </div>
+      <div class="card">
+        <h3>📐 Smartare dygnsplanering</h3>
+        <div class="note">Planeraren räknar nu med <b>effekttariff</b> och <b>batterislitage i öre/kWh</b>, så planen undviker dyra effekttoppar och inte sliter på husbatteriet för småpengar. En gemensam <b>effektbudget</b> samplanerar lasterna – varmvatten och spabad reserveras före elbilen, och värmepumpen förvärmer inom samma budget. Elbilskortet förklarar dessutom <b>varför laddningen stoppade</b>, i stället för att bara visa att den gjorde det.</div>
+      </div>
+      <div class="card">
         <h3>🖥️ Nytt webbgränssnitt &amp; Kurvlabb</h3>
         <div class="note">Snabbare översikt med dynamisk husbild ur realtidsflödet, ljust/mörkt tema, mobil bottenmeny och nya <b>Kurvlabb</b> för att granska elpris, rumstemp, börvärde och värmepumpens gång timme för timme.</div>
       </div>
@@ -208,7 +217,7 @@
     <div class="grid">
       <div class="card">
         <h3>🧠 Optimeringsmotor (MPC &amp; ML)</h3>
-        <div class="note">Vår molnoptimerare (<code>energywizard-planner</code>) beräknar dygnsplanen med dynamisk programmering (MPC), väderprognos och lastprognos — för att tajma värme, varmvatten, elbil och batteri mot lägsta snittpris.</div>
+        <div class="note">Vår molnoptimerare (<code>energywizard-planner</code>) beräknar dygnsplanen med dynamisk programmering (MPC), väderprognos och lastprognos — för att tajma värme, varmvatten, elbil och batteri mot lägsta snittpris. Värmepumpens MPC-styrning kör live sedan december 2026 och har hållit tillsatsvärmen på noll timmar genom många minusgrader.</div>
       </div>
       <div class="card">
         <h3>🔋 Huset som värmebatteri</h3>
@@ -258,7 +267,7 @@
       <p>Att bygga, testa och vidareutveckla EnergyWizard i den här takten har kostat hundratals timmar och riktiga pengar ur egen ficka – bland annat <b>miljoner och åter miljoner AI-tokens</b>, löpande testning mot riktig hårdvara och serverdrift. För att projektet ska kunna fortsätta utvecklas långsiktigt utan reklam eller försäljning av användardata har vi valt en tydlig uppdelning:</p>
       <ul>
         <li><b>Alltid öppet &amp; lokalt hos dig (AGPL-3.0):</b> Drivrutiner, Home Assistant-koppling, din historik/data och alla säkerhetsspärrar (huvudsäkringsskydd, kompressorskydd, temperaturgolv) körs 100 % lokalt hos dig.</li>
-        <li><b>Molnoptimeraren (energywizard-planner):</b> Här bygger vi den avancerade optimeringen framöver (värmepumps-MPC, smartare spabads-, elbil- och batteriplanering). Den är <b>helt gratis under öppen beta (Early Access)</b> och kommer på sikt finansieras via en låg månadsavgift – alltid bara en liten bråkdel av vad EnergyWizard sparar åt dig.</li>
+        <li><b>Molnoptimeraren (energywizard-planner):</b> Här kör den avancerade optimeringen – värmepumps-MPC (live sedan december 2026), smartare spabads-, elbil- och batteriplanering. Den är <b>helt gratis under öppen beta (Early Access)</b> och kommer på sikt finansieras via en låg månadsavgift – alltid bara en liten bråkdel av vad EnergyWizard sparar åt dig.</li>
       </ul>
     </div>
   </section>

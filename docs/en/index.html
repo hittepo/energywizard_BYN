@@ -42,6 +42,15 @@
     <h2>New in December 2026</h2>
     <div class="grid cols-2">
       <div class="card">
+        <h3>🧠 MPC heating control – live and proven</h3>
+        <div class="note">Model Predictive Control (MPC) plans heating ahead instead of reacting afterwards: a model of how the house gains and loses heat, the weather forecast and hourly electricity prices produce a heating schedule that preheats on cheap hours before the cold arrives and holds back when the sun will do the heating for free. MPC has been running live in my own house since December 2026 – with <b>zero hours of auxiliary heat despite many sub-zero days</b>.</div>
+        <img src="../mpc-energywizard.webp" alt="EnergyWizard MPC: the house plans heating from temperature, electricity price and weather forecast" style="max-width:100%; border-radius:8px; margin-top:12px;" loading="lazy">
+      </div>
+      <div class="card">
+        <h3>📐 Smarter day-ahead planning</h3>
+        <div class="note">The planner now accounts for <b>capacity tariffs</b> and <b>battery wear in öre/kWh</b>, so the plan avoids expensive power peaks and does not wear out the home battery for pennies. A shared <b>power budget</b> co-plans the loads – hot water and spa are reserved before the EV, and the heat pump preheats within the same budget. The EV card also explains <b>why charging stopped</b>, instead of just showing that it did.</div>
+      </div>
+      <div class="card">
         <h3>🖥️ New web dashboard &amp; Curve Lab</h3>
         <div class="note">Cleaner overview with a live house flow diagram, light/dark theme, mobile bottom navigation and the new <b>Curve Lab</b> to inspect price, indoor temperature, setpoint and heat pump cycles hour by hour.</div>
       </div>
@@ -208,7 +217,7 @@
     <div class="grid">
       <div class="card">
         <h3>🧠 Optimization engine (MPC &amp; ML)</h3>
-        <div class="note">Our cloud optimizer (<code>energywizard-planner</code>) computes the day-ahead plan using dynamic programming (MPC), weather forecasts and household load forecasts — timing heating, hot water, EV and battery for the lowest average price.</div>
+        <div class="note">Our cloud optimizer (<code>energywizard-planner</code>) computes the day-ahead plan using dynamic programming (MPC), weather forecasts and household load forecasts — timing heating, hot water, EV and battery for the lowest average price. Heat pump MPC control has been running live since December 2026, keeping auxiliary heat at zero hours through many sub-zero days.</div>
       </div>
       <div class="card">
         <h3>🔋 The house as a heat battery</h3>
