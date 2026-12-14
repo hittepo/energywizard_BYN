@@ -1,15 +1,15 @@
 {
- "updated": "2026-12-13",
- "installations": 92,
+ "updated": "2026-12-14",
+ "installations": 97,
  "equipment": {
   "heatpump": [
    {
     "name": "NIBE",
-    "n": 19
+    "n": 21
    },
    {
     "name": "Thermia",
-    "n": 7
+    "n": 6
    },
    {
     "name": "Mitsubishi Electric",
@@ -41,7 +41,7 @@
   "solar": [
    {
     "name": "Sungrow",
-    "n": 7
+    "n": 5
    },
    {
     "name": "Huawei",
@@ -78,16 +78,20 @@
    {
     "name": "Hypontech",
     "n": 1
+   },
+   {
+    "name": "SAJ",
+    "n": 1
    }
   ],
   "battery": [
    {
-    "name": "Sungrow",
-    "n": 6
+    "name": "Huawei",
+    "n": 5
    },
    {
-    "name": "Huawei",
-    "n": 4
+    "name": "Sungrow",
+    "n": 5
    },
    {
     "name": "Growatt",
@@ -103,10 +107,6 @@
    },
    {
     "name": "SolaX",
-    "n": 2
-   },
-   {
-    "name": "Sonnen",
     "n": 2
    },
    {
@@ -128,12 +128,16 @@
    {
     "name": "SolarEdge",
     "n": 1
+   },
+   {
+    "name": "Sonnen",
+    "n": 1
    }
   ],
   "charger": [
    {
     "name": "Easee",
-    "n": 17
+    "n": 18
    },
    {
     "name": "Zaptec",
@@ -149,10 +153,6 @@
    },
    {
     "name": "Wallbox",
-    "n": 2
-   },
-   {
-    "name": "StarCharge",
     "n": 1
    },
    {
@@ -179,7 +179,7 @@
    },
    {
     "name": "Kia",
-    "n": 5
+    "n": 4
    },
    {
     "name": "Škoda",
@@ -202,6 +202,10 @@
     "n": 2
    },
    {
+    "name": "Zeekr",
+    "n": 2
+   },
+   {
     "name": "Audi",
     "n": 1
    },
@@ -210,26 +214,18 @@
     "n": 1
    },
    {
-    "name": "MG",
-    "n": 1
-   },
-   {
     "name": "Mazda",
     "n": 1
    },
    {
-    "name": "Renault",
-    "n": 1
-   },
-   {
-    "name": "Zeekr",
+    "name": "Vauxhall",
     "n": 1
    }
   ],
   "meter": [
    {
     "name": "Tibber",
-    "n": 25
+    "n": 29
    },
    {
     "name": "HomeWizard",
@@ -245,10 +241,6 @@
    },
    {
     "name": "Solis",
-    "n": 2
-   },
-   {
-    "name": "Sonnen",
     "n": 2
    },
    {
@@ -273,6 +265,10 @@
    },
    {
     "name": "Remne",
+    "n": 1
+   },
+   {
+    "name": "Sonnen",
     "n": 1
    },
    {
