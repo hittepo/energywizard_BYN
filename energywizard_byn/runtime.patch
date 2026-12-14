@@ -1,0 +1,614 @@
+diff --git a/smartbox/drivers/heatpump_ha_entities.py b/smartbox/drivers/heatpump_ha_entities.py
+index ab0da53..6e5d6c6 100644
+--- a/smartbox/drivers/heatpump_ha_entities.py
++++ b/smartbox/drivers/heatpump_ha_entities.py
+@@ -69,6 +69,9 @@ class HaEntitiesHeatPumpDriver(HeatPumpDriver):
+         out = {k: self._num(k) for k in _READ}
+         out["compressor_running"] = compressor_running(self._e.get("compressor"), self._num("compressor"),
+                                                        lambda: homeassistant._get_raw_state(self._e["compressor"]))
++        hz = (homeassistant._states_cache.get(self._e.get("compressor")) or {}).get("attributes") or {}
++        if hz.get("unit_of_measurement") == "Hz":
++            out["compressor_frequency_hz"] = self._num("compressor")
+         out["compressor_power_kw"] = None
+         out["compressor_power_w"] = self._power_w()
+         out["pump_duty"] = self._duty(out["compressor_power_w"])
+diff --git a/smartbox/energy_balance.py b/smartbox/energy_balance.py
+index 69e1468..042c040 100644
+--- a/smartbox/energy_balance.py
++++ b/smartbox/energy_balance.py
+@@ -4,6 +4,9 @@ Läsningsinvarianten (#800): saknat/implausibelt är None, aldrig 0. En
+ komponent som inte finns i installationen är däremot verkligen 0 - det
+ avgör anroparen (main.py känner HAS_SOLAR/HAS_BATTERY) innan den räknar.
+ """
++import math
++import re
++
+ import reading
+ 
+ 
+@@ -54,20 +57,58 @@ def house_consumption_w(solar_w, grid_net_w, battery_w):
+     return total
+ 
+ 
+-def pump_el_w(pump_data: dict | None, estimate_w) -> float:
++def pump_el_w(pump_data, estimate_w):
++    return pump_reading(pump_data, estimate_w)[0]
++
++
++def pump_meter_ids(cfg):
++    value = (cfg or {}).get("pump_meter")
++    if isinstance(value, str):
++        value = [value]
++    if not isinstance(value, list) or not all(
++            isinstance(v, str) and re.fullmatch(r"sensor\.[a-z0-9_]+", v)
++            and not v.startswith(("sensor.byn_", "sensor.smartbox_", "sensor.energywizard_")) for v in value):
++        return ()
++    return tuple(dict.fromkeys(value))
++
++
++def power_sum(ids, states, maximum=30000):
++    """Sum a complete set only. A cumulative energy counter cannot measure power."""
++    total = 0.0
++    if not ids:
++        return None
++    for entity in dict.fromkeys(ids):
++        data = (states or {}).get(entity) or {}
++        factor = {"W": 1, "kW": 1000}.get((data.get("attributes") or {}).get("unit_of_measurement"))
++        if factor is None or isinstance(data.get("state"), bool):
++            return None
++        try:
++            watts = float(data.get("state")) * factor
++        except (TypeError, ValueError, OverflowError):
++            return None
++        if not math.isfinite(watts) or watts < 0:
++            return None
++        total += watts
++    return total if total <= maximum else None
++
++
++def pump_reading(pump_data, estimate_w, meters=(), states=None):
+     """Värmepumpens eleffekt (W) för lastnedbrytningen och COP: uppmätt (compressor_power_w, t.ex. NIBE lokal
+     register 1048 eller HeishaMon) när drivrutinen ger den, annars uppskattad ur framledningen när kompressorn går.
+     #178: kurvan gav 2192 W när pumpen mätte 437 W (24 Hz), så "Oförklarat" blev för litet.
+     Implausibel uppmätt effekt loggas och ignoreras (#800) i stället för att tyst falla
+     tillbaka - men kurvan är fortfarande bättre än ingenting när kompressorn går."""
++    total = power_sum(meters, states)
++    if total is not None:
++        return total, "elmätare"
+     p = pump_data or {}
+     measured = reading.power_w(p.get("compressor_power_w"), "värmepumpens effektgivare",
+                                lo=0.0, hi=30_000.0)
+     if measured is not None:
+-        return measured
++        return measured, "drivrutin"
+     if p.get("compressor_running") in (1, True):
+-        return float(estimate_w(p.get("forward_temp")))
+-    return 0.0
++        return float(estimate_w(p.get("forward_temp"))), "uppskattad"
++    return 0.0, "avstängd" if p.get("compressor_running") in (0, False) else "okänd"
+ 
+ 
+ def estimate_cop(forward_c, brine_in_c):
+diff --git a/smartbox/ha_publisher.py b/smartbox/ha_publisher.py
+index 7c11196..7ee817a 100644
+--- a/smartbox/ha_publisher.py
++++ b/smartbox/ha_publisher.py
+@@ -5,6 +5,7 @@ Körs i en egen bakgrundstråd (start() anropas en gång från main.py) och läs
+ kan aldrig påverka styrningen. Sensorerna skapas via HA:s REST-API (icke-persistenta, uppdateras varje minut).
+ """
+ from local_sql import local_sql
++import os
+ import threading
+ import time
+ import zoneinfo
+@@ -242,9 +243,11 @@ def _loop():
+     while True:
+         try:
+             import mqtt_bridge
+-            mqtt_bridge.ensure()                       # MQTT med autodiscovery om en broker är inställd
++            local_app = os.getenv("EW_BYN_ADDON") == "1"
++            if not local_app:
++                mqtt_bridge.ensure()
+             ents = _collect()
+-            if not mqtt_bridge.publish(ents):
++            if local_app or not mqtt_bridge.publish(ents):
+                 homeassistant.publish_states(ents)     # utan MQTT: REST som förut
+         except Exception as e:  # ska aldrig påverka något annat
+             print(f"⚠️ ha_publisher: {e}")
+diff --git a/smartbox/homeassistant.py b/smartbox/homeassistant.py
+index 43bd9ba..d2a7c68 100644
+--- a/smartbox/homeassistant.py
++++ b/smartbox/homeassistant.py
+@@ -234,6 +234,11 @@ def publish_states(entities: dict):
+     """Publicerar smartbox-värden som sensorer i HA (POST /api/states/<entity_id>) så de kan visas i dashboarden.
+     entities = {entity_id: (state, attributes)}. Sensorerna är icke-persistenta (finns tills HA startas om) och
+     uppdateras varje minut. Körs i egen tråd; avbryter vid första fel så att en nedstängd HA aldrig hindrar något."""
++    if os.getenv("EW_BYN_ADDON") == "1":
++        # Separate namespace so the original EnergyWizard can be observed alongside BYN.
++        entities = {re.sub(r"^((?:binary_)?sensor\.)(?:smartbox_|energywizard_)", r"\1byn_", key):
++                    (state, dict(attrs, friendly_name="BYN " + attrs.get("friendly_name", key).removeprefix("Smartbox ")))
++                    for key, (state, attrs) in entities.items()}
+     _PUBLISHED.update(entities.keys())
+     for entity_id, (state, attrs) in entities.items():
+         if state is None:
+diff --git a/smartbox/logger.py b/smartbox/logger.py
+index 72a50e8..6f1488a 100644
+--- a/smartbox/logger.py
++++ b/smartbox/logger.py
+@@ -207,6 +207,7 @@ def init_log_db():
+                         ADD COLUMN IF NOT EXISTS degree_minutes        NUMERIC,
+                         ADD COLUMN IF NOT EXISTS compressor_frequency_hz NUMERIC,
+                         ADD COLUMN IF NOT EXISTS compressor_power_w     NUMERIC,
++                        ADD COLUMN IF NOT EXISTS pump_power_source      TEXT,
+                         ADD COLUMN IF NOT EXISTS pump_duty              VARCHAR(16),
+                         ADD COLUMN IF NOT EXISTS hot_water_power_w       NUMERIC,
+                         ADD COLUMN IF NOT EXISTS hot_water_boost_active  BOOLEAN,
+@@ -460,6 +461,7 @@ def log_status(
+             "hc_forward_temp": p.get("hc_forward_temp"),
+             "compressor_frequency_hz": p.get("compressor_frequency_hz"),
+             "compressor_power_w": p.get("compressor_power_w"),
++            "pump_power_source": p.get("pump_power_source"),
+             "pump_duty": p.get("pump_duty") if p.get("pump_duty") in ("heat", "hot_water", "other") else None,
+             **hot_water_power.log_fields(p),
+             "hot_water_boost_active": p.get('hot_water_boost_active') if type(p.get('hot_water_boost_active')) is bool else None,
+diff --git a/smartbox/main.py b/smartbox/main.py
+index d6b5df4..fab82df 100644
+--- a/smartbox/main.py
++++ b/smartbox/main.py
+@@ -1563,14 +1563,13 @@ def _run_load_breakdown_and_alerts(now, _charger_list, car_charger_data, avg_tot
+                 _c.execute(_tx("INSERT INTO overrides (device, mode, updated_at) VALUES ('ev_charging_car', :m, NOW()) ON CONFLICT (device) DO UPDATE SET mode = EXCLUDED.mode, updated_at = NOW()"), {"m": _laddar_txt})
+             _solar_persist["laddar"] = _laddar_txt
+         _extra = []
+-        _used_power = set()
++        _used_power = set(energy_balance.pump_meter_ids(house_cfg))
+         for _ld in list(house_config.custom_loads(house_cfg)) + electric_heat_control.loads((house_cfg or {}).get("electric_heat")):
+             if any(_e in _used_power for _e in _ld["entities"]):
+                 continue
+-            _vals = [homeassistant.get_power_w(_e) for _e in _ld["entities"]]
+-            _vals = [v for v in _vals if isinstance(v, (int, float)) and math.isfinite(v)]
+-            if _vals:
+-                _extra.append({"name": _ld["name"], "w": round(max(0.0, sum(_vals)))})
++            _watts = energy_balance.power_sum(_ld["entities"], homeassistant._states_cache, maximum=1000000)
++            if _watts is not None:
++                _extra.append({"name": _ld["name"], "w": round(_watts)})
+             _used_power.update(_ld["entities"])
+         _extra.extend(electric_heat.measured(
+             (house_cfg or {}).get("electric_heat"),
+@@ -1757,7 +1756,7 @@ while True:
+             ev_schedule = {car: {int(k): v for k, v in days.items() if str(k).isdigit()} for car, days in raw_ev_schedule.items()}
+ 
+             # Uppdatera väderprognos var 4:e timme
+-            if last_weather_update is None or (now.hour % 4 == 0 and last_weather_update != now.hour):
++            if os.getenv("EW_LOCAL_ONLY") != "1" and (last_weather_update is None or (now.hour % 4 == 0 and last_weather_update != now.hour)):
+                 # FIX: fånga returvärdet och larma vid upprepade misslyckanden (likt SolarEdge/pump-offline)
+                 weather_ok = False
+                 try:
+@@ -1851,7 +1850,8 @@ while True:
+             _publish_ftw_status()                           # FTW-enheter som inte svarar syns på Översikt (#184-#186)
+             try:
+                 import update_check
+-                update_check.notify_if_new()                # en avisering per ny version (kollas högst var sjätte timme)
++                if os.getenv("EW_LOCAL_ONLY") != "1":
++                    update_check.notify_if_new()                # en avisering per ny version (kollas högst var sjätte timme)
+             except Exception:
+                 pass
+             def _support_rate_now():
+@@ -3572,7 +3572,12 @@ while True:
+ 
+             # COP Estimering
+             cop = None
+-            avg_tot = energy_balance.pump_el_w(pump_data, _estimate_pump_el_w)   # uppmätt när pumpen ger det (#178)
++            _meters = energy_balance.pump_meter_ids(house_cfg)
++            avg_tot, _pump_source = energy_balance.pump_reading(
++                pump_data, _estimate_pump_el_w, _meters, homeassistant._states_cache)
++            # Persist the selected electrical source separately from the pump's own
++            # compressor data. The external meter can also include auxiliary heat.
++            _pump_log = {"pump_power_source": _pump_source}
+             if pump_data and pump_data.get("compressor_running") == 1:
+                 cop = energy_balance.estimate_cop(pump_data.get("forward_temp"), pump_data.get("brine_in_temp"))
+                 # Saknas framledning eller köldbärare (givare ur) är COP och värmeeffekt okända, inte uppskattade på 0 °C
+@@ -3693,7 +3698,7 @@ while True:
+                 avg_hl1, avg_hl2, avg_hl3, avg_tot,  # Använder Tibber faser för loggning här
+                 consumed_kwh, current_kwh,
+                 cloud_cover, wind_speed, avg_net, wind_dir,
+-                solar_now, pump_data, dict(solar_data or {}, limit_pct=current_solar_limit_pct,
++                solar_now, dict(pump_data or {}, **_pump_log), dict(solar_data or {}, limit_pct=current_solar_limit_pct,
+                     battery_plan_id=((_battery.get("plan") or {}).get("plan_id")
+                                      if battery_cfg["control"] == "styr" and battery_cfg.get("plan") else None),
+                     battery_plan_rule=_battery.get("decision_rule")), ha_temps,
+@@ -3731,6 +3736,11 @@ while True:
+             try:
+                 _r1 = lambda v, n=1: round(float(v), n) if v is not None else None
+                 _pub = {
++                    "sensor.smartbox_pump_el": (
++                        "unavailable" if _pump_source == "okänd" else _r1(avg_tot),
++                        {"friendly_name": "Värmepumpens eleffekt", "unit_of_measurement": "W",
++                         "device_class": "power", "state_class": "measurement",
++                         "källa": _pump_source, "mätare": list(_meters)}),
+                     "sensor.smartbox_inomhustemp": (_r1(indoor_temp), {"friendly_name": "Smartbox Inomhustemperatur", "unit_of_measurement": "°C", "device_class": "temperature", "state_class": "measurement"}),
+                     "sensor.smartbox_luftfuktighet": (_r1(ha_temps.get("indoor_humidity")), {"friendly_name": "Smartbox Luftfuktighet", "unit_of_measurement": "%", "device_class": "humidity", "state_class": "measurement"}),
+                     "sensor.smartbox_elpris": (_r1(current_price, 3), {"friendly_name": "Smartbox Elpris", "unit_of_measurement": f"{nordpool.cost_settings()['symbol']}/kWh", "icon": "mdi:cash", "nasta_pris": _r1(next_price, 3)}),
+diff --git a/smartbox/nordpool.py b/smartbox/nordpool.py
+index 2d21cf1..3e04371 100644
+--- a/smartbox/nordpool.py
++++ b/smartbox/nordpool.py
+@@ -511,6 +511,15 @@ def parse_price_attributes(attrs: dict, unit: str = "") -> list:
+     """[(start, end, pris per kWh)] ur en prissensors attribut, sorterat och utan dubbletter. Tomt om inget känns igen."""
+     points = {}
+     top_level_starts = set()
++    # F730 Node-RED publishes spot prices in SEK/kWh, with explicit interval ends.
++    preview = (attrs or {}).get("prisintervall")
++    if isinstance(preview, list):
++        for row in preview:
++            if not isinstance(row, dict) or type(row.get("pris")) not in (int, float):
++                continue
++            start, end = _parse_ts(row.get("start")), _parse_ts(row.get("slut"))
++            if start and end and timedelta(0) < end - start <= timedelta(hours=1) and math.isfinite(row["pris"]):
++                points[start] = (end, float(row["pris"]))
+     for name in PRICE_LIST_ATTRS:
+         items = (attrs or {}).get(name)
+         if not isinstance(items, list):
+@@ -561,6 +570,8 @@ def recognize_price_entity(state: dict):
+     if not parse_price_attributes(a, a.get("unit_of_measurement", "")):
+         return None
+     e = state.get("entity_id", "")
++    if "prisintervall" in a:
++        return "F730 Node-RED"
+     if "raw_today" in a and any("hour" in (x or {}) for x in a.get("raw_today") or []):
+         return "Energi Data Service"
+     if "raw_today" in a:
+@@ -688,13 +699,15 @@ def fetch_ha_nordpool_and_save(date_obj, refresh_all=False):
+             if state is None:
+                 continue
+             attrs = state.get("attributes") or {}
++            if "prisintervall" in attrs and state.get("state") in ("unavailable", "unknown"):
++                continue
+             unit = attrs.get("unit_of_measurement", "")
+             if cost_settings()["country"] == "CZ" and not _is_czech_price_unit(unit):
+                 # Fel konfiguration i HA — varning, inte ❌ (telemetri skulle annars räkna det som programfel).
+                 print(f"⚠️ Czech price sensor ({entity}) must use CZK/kWh or CZK/MWh; currency conversion is not automatic.")
+                 continue
+             amber = "forecasts" in attrs
+-            refreshing = price_final_mode() == "false" or (price_final_mode() == "auto" and amber)
++            refreshing = price_final_mode() == "false" or (price_final_mode() == "auto" and (amber or "prisintervall" in attrs))
+             dynamic = dynamic or refreshing
+             rows = parse_price_attributes(attrs, attrs.get("unit_of_measurement", ""))
+             for start, end, value in rows:
+@@ -769,6 +782,8 @@ def _fetch_and_save(date_obj):
+     """Hämtar och sparar ett dygns priser enligt konfigurerad PRICE_SOURCE, med automatisk
+     fallback till elprisetjustnu.se samma cykel om den primära källan misslyckas - pris-
+     optimeringen får aldrig stå helt utan källa bara för att HA-integrationen är otillgänglig."""
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        return fetch_ha_nordpool_and_save(date_obj)
+     if price_source() == "nordpool_api":
+         return fetch_nordpool_api_and_save(date_obj)
+     if price_source() == "ha_nordpool":
+diff --git a/smartbox/shadow.py b/smartbox/shadow.py
+index 9543abd..8569e28 100644
+--- a/smartbox/shadow.py
++++ b/smartbox/shadow.py
+@@ -56,6 +56,8 @@ class bypass:
+ 
+ 
+ def active() -> bool:
++    if os.getenv("EW_BYN_ADDON") == "1":
++        return True
+     if getattr(_tl, "bypass", False):
+         return False
+     if os.environ.get("SHADOW_MODE", "").strip().lower() in ("1", "true", "ja", "yes"):
+diff --git a/smartbox/telemetry.py b/smartbox/telemetry.py
+index 8779065..dfba0b0 100644
+--- a/smartbox/telemetry.py
++++ b/smartbox/telemetry.py
+@@ -35,7 +35,7 @@ import requests
+ # Alltid på i byggena (Emils beslut 2026-11-06), ingen avstängning. Inget användningsvillkor: AGPL ger rätt att ändra
+ # bort den i en egen version (#231). Vad som skickas står i README ("Telemetri") och nedan.
+ # TELEMETRY_OPT_IN och tilläggets telemetry_opt_in/anonymous_ping läses inte längre.
+-OPT_IN = True
++OPT_IN = os.getenv("EW_LOCAL_ONLY") != "1"
+ # Tom sträng = standard: docker-compose skickar TELEMETRY_ENDPOINT= (tom) när .env saknar raden, och då
+ # skickades ingenting alls (upptäckt 2026-11-03 - Emils eget hus syntes aldrig i samlaren).
+ ENDPOINT = "https://energywizzard.profitalgos.com/telemetry"      # fast: telemetrin är obligatorisk (2026-11-06)
+@@ -307,6 +307,8 @@ def _setup_summary(cfg: dict) -> list[str]:
+ 
+ def maybe_send_daily(cfg: dict, now: datetime | None = None) -> None:
+     """Anropas varje varv i huvudloopen: skickar översikten igen när ett dygn gått (signalen "aktiv")."""
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        return
+     global _last_snapshot
+     now = now or datetime.now(timezone.utc)
+     if not (OPT_IN and ENDPOINT):
+@@ -326,6 +328,8 @@ def send_support_bundle(text: str, cfg: dict | None = None, request_id: int | No
+     en referens, t.ex. EW-7K3F2, att skriva i ärendet. request_id fyller en begäran från en administratör, och bara då.
+     Saneras här (log_scrub) och igen i samlaren, sparas 7 dagar och kan bara läsas av administratörerna. Till skillnad från
+     telemetrin kastar den fel: användaren tryckte på en knapp och ska få veta."""
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        raise RuntimeError("Lokal drift: loggdelning avstängd")
+     import log_scrub
+     body = log_scrub.scrub(str(text or ""))[-300000:]
+     if not body.strip():
+@@ -368,6 +372,8 @@ def _poll_log_request(cfg: dict) -> None:
+ 
+ 
+ def _poll_log_request_once(cfg: dict) -> None:
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        return
+     import support_bundle
+     house = house_hash(cfg)
+     if not house or len(house) != 16:
+@@ -397,6 +403,8 @@ def _poll_log_request_once(cfg: dict) -> None:
+ 
+ def maybe_poll_log_request(cfg: dict, now: datetime | None = None) -> None:
+     """Högst var 15:e minut, i en egen tråd, så att en långsam samlare inte bromsar huvudloopen."""
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        return
+     global _last_log_poll
+     now = now or datetime.now(timezone.utc)
+     if not ENDPOINT:
+@@ -418,6 +426,8 @@ class InvalidLogDecision(ValueError):
+ 
+ def answer_log_request(cfg: dict | None, decision: str) -> dict:
+     """Ägarens svar på en väntande begäran. send skickar den sanerade loggen. deny skickar ingen text."""
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        raise RuntimeError("Lokal drift: loggdelning avstängd")
+     import support_bundle
+     waiting = support_bundle.pending()
+     if not waiting:
+@@ -497,6 +507,8 @@ def _savings_summary(engine=None, today: str | None = None) -> dict | None:
+ def send_driver_snapshot(cfg: dict, with_savings: bool = False) -> None:
+     """Skickas vid uppstart och sedan en gång per dygn - vilka drivrutinkategorier som är aktiva. with_savings: dygnsrapporten
+     (egen tråd) tar också med besparingen; startrapporten gör det inte, eftersom den läser hela historiken."""
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        return
+     global _last_snapshot
+     if not (OPT_IN and ENDPOINT):
+         return
+@@ -542,6 +554,8 @@ def report_error(cfg: dict, module: str, error_type: str) -> None:
+     av. Avdubblar en gång/timme per (modul, feltyp): en upprepad bugg spammar inte samlaren, men ett fel som
+     kvarstår rapporteras igen varje timme, så Installationer kan visa bara fel som fortfarande uppstår.
+     #227: när supportutdrag är på (standard) bifogas ett sanerat loggutdrag."""
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        return
+     if not (OPT_IN and ENDPOINT):
+         return
+     try:
+@@ -579,6 +593,8 @@ _hook_cfg: dict = {}
+ 
+ 
+ def install_error_hook(cfg: dict) -> None:
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        return
+     import builtins
+     import sys
+     import threading
+diff --git a/webdashboard/app.py b/webdashboard/app.py
+index 2237d9c..66b87ac 100644
+--- a/webdashboard/app.py
++++ b/webdashboard/app.py
+@@ -197,7 +197,8 @@ app = FastAPI(title="EnergyWizard Webdashboard")
+ @app.on_event("startup")
+ async def _start_image_checks():
+     global _image_update_task
+-    _image_update_task = asyncio.create_task(_image_update_loop())
++    if os.getenv("EW_LOCAL_ONLY") != "1":
++        _image_update_task = asyncio.create_task(_image_update_loop())
+     try:
+         import savings
+         from datetime import datetime
+@@ -241,6 +242,9 @@ async def _print_welcome():
+     print("")
+     print("=" * 66)
+     print("🔆  EnergyWizard webdashboard är igång!")
++    if os.getenv("EW_BYN_ADDON") == "1":
++        print("    Öppna EnergyWizard BYN via Home Assistant.")
++        return
+     print("    Besök http://<din-servers-lokala-IP>:8503 i webbläsaren")
+     print("    (hittar du inte IP:n? \"ip addr\" på servern, eller din routers DHCP-lista)")
+     print("=" * 66)
+@@ -249,6 +253,10 @@ async def _print_welcome():
+ 
+ @app.middleware("http")
+ async def guard(request: Request, call_next):
++    if os.getenv("EW_BYN_ADDON") == "1" and not AUTH.ingress_user(request):
++        return JSONResponse({"detail": "Öppna via Home Assistant"}, status_code=403)
++    if os.getenv("EW_LOCAL_ONLY") == "1" and request.url.path.startswith(("/api/planner/register", "/api/planner/portal")):
++        return JSONResponse({"detail": "Lokal planering är aktiverad"}, status_code=403)
+     err = AUTH.guard_response(request)
+     if err is not None:
+         return err
+@@ -263,6 +271,12 @@ async def guard(request: Request, call_next):
+             )
+     resp = await call_next(request)
+     resp.headers.update(webauth.SECURITY_HEADERS)
++    if os.getenv("EW_BYN_ADDON") == "1":
++        resp.headers["Content-Security-Policy"] = (
++            "default-src 'self'; connect-src 'self'; script-src 'self' 'unsafe-inline'; "
++            "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; "
++            "object-src 'none'; form-action 'self'; base-uri 'self'")
++        resp.headers["X-DNS-Prefetch-Control"] = "off"
+     if request.url.path.startswith("/api/"):
+         resp.headers["Cache-Control"] = "no-store"
+     elif request.url.path.startswith("/static/") or request.url.path == "/":
+@@ -876,6 +890,8 @@ async def shadow_get():
+ 
+ @app.post("/api/shadow")
+ async def shadow_set(request: Request):
++    if os.getenv("EW_BYN_ADDON") == "1":
++        return JSONResponse({"error": "BYN körs i skuggläge"}, status_code=403)
+     role, _ = AUTH.session(request)
+     if role != "owner":
+         return JSONResponse({"error": "Bara ägaren kan slå på eller av skuggläget"}, status_code=403)
+@@ -897,6 +913,8 @@ _CLOUD_PLANNER_URL = os.environ.get("EW_PLANNER_URL", "").strip().rstrip("/") or
+ 
+ 
+ def _planner_cloud_status() -> dict:
++    if os.getenv("EW_LOCAL_ONLY") == "1":
++        return {"active": False, "local_only": True, "status": "local"}
+     try:
+         env_remote = os.environ.get("EW_PLANNER_MODE", "").strip().lower() == "remote"
+         saved_tok = bool(ew_settings.get("planner_token"))
+@@ -1815,6 +1833,7 @@ async def overview(request: Request):
+         "has_heat_pump": _has_heat_pump(),
+         "has_indoor_sensor": row.get("indoor_temp") is not None,
+         "planner_cloud": _planner_cloud_status(),
++        "byn_shadow": os.getenv("EW_BYN_ADDON") == "1",
+         "sthlm_time": str(row["sthlm_time"]),
+         "price_24h": [{"t": r[0].isoformat(), "p": float(r[1])} for r in price_hist],
+         "heat_battery": _heat_battery(row),
+@@ -1867,6 +1886,8 @@ def _pump_block(row, duty_today=None):
+             "compressor_running": row.get("compressor_running"),
+             "compressor_frequency_hz": _n(row.get("compressor_frequency_hz")),
+             "compressor_power_w": _n(row.get("compressor_power_w")),
++            "pump_power_source": row.get("pump_power_source"),
++            "pump_el_w": _n(row.get("avg_w_tot")) if row.get("pump_power_source") not in (None, "okänd") else None,
+             "heat_produced_kwh_1h": produced, "electric_used_kwh_1h": used,
+             "cop_1h": round(produced / used, 1) if produced is not None and used is not None and used >= 0.05 else None,
+             "cop_est": _n(row.get("cop")),
+@@ -3485,6 +3506,31 @@ def _build_house_config_yaml(sel: dict) -> str:
+             lines.append("    # power_w_invert: true   # om mätaren visar EXPORT som positivt")
+         if pm.get("secondary_power_w") and re.fullmatch(r"sensor\.[a-z0-9_]+", str(pm["secondary_power_w"])):
+             lines.append(f"  secondary_power_w: {pm['secondary_power_w']}   # annan byggnad - visas, styr inte säkringsskyddet")
++    used = {"sensor.smartbox_pump_el"}
++    if pm:
++        used.update(v for v in (pm.get("entities") or {}).values() if isinstance(v, str))
++
++    def take_meter(value):
++        if not isinstance(value, str) or not re.fullmatch(r"sensor[.][a-z0-9_]+", value) or value in used:
++            return False
++        if value.startswith(("sensor.byn_", "sensor.smartbox_", "sensor.energywizard_")):
++            return False
++        used.add(value)
++        return True
++
++    meters = [v for v in sel.get("pump_meter") or [] if take_meter(v)]
++    if meters or sel.get("clear_meters") is True:
++        lines += ["", "pump_meter: " + json.dumps(meters)]
++    load_lines = []
++    for item in sel.get("loads") or []:
++        if isinstance(item, dict) and take_meter(item.get("power")):
++            name = str(item.get("name") or item["power"])[:35]
++            label = f"{len(load_lines) // 2 + 1}. {name}"
++            load_lines.extend(["  - name: " + json.dumps(label, ensure_ascii=False), "    power: " + item["power"]])
++    if load_lines:
++        lines += ["", "loads:", *load_lines]
++    elif sel.get("clear_meters") is True:
++        lines += ["", "loads: []"]
+     lines += ["", "fuse:", "  main_fuse_a: 25  # FYLL I - din huvudsäkring i Ampere"]
+     heaters = []
+     for item in sel.get("heaters") or []:
+diff --git a/webdashboard/static/app.js b/webdashboard/static/app.js
+index bf83410..e692122 100644
+--- a/webdashboard/static/app.js
++++ b/webdashboard/static/app.js
+@@ -738,7 +738,18 @@ async function renderOversikt() {
+       };
+     }
+   }
+-  if (d.planner_cloud && d.planner_cloud.active === false && localStorage.getItem("ew_planner_nudge_dismissed") !== "1") {
++  if (d.planner_cloud?.local_only && d.pump) {
++    const p = d.pump;
++    const value = p.pump_el_w == null ? "–" : fmt(p.pump_el_w, 0, "W");
++    const text = { "elmätare": "Elmätare", "drivrutin": "Rapporterad av pumpen",
++      "uppskattad": "Uppskattning från framledning", "avstängd": "Kompressorn står still" };
++    fillBanner("plannerslot", `<div class="card" style="margin-bottom:16px">
++      <div class="note">EnergyWizard BYN · Lokal planering${d.byn_shadow ? " · Skuggläge" : ""}</div>
++      <div style="font-size:1.35rem;font-weight:700;margin:4px 0">Värmepump · ${value}</div>
++      <div class="note">${text[p.pump_power_source] || "Mätvärde saknas"}${d.byn_shadow ? " · Inga kommandon skickas till pumpen" : ""}</div>
++    </div>`);
++  }
++  if (d.planner_cloud && !d.planner_cloud.local_only && d.planner_cloud.active === false && localStorage.getItem("ew_planner_nudge_dismissed") !== "1") {
+     if (fillBanner("plannerslot", `<div class="card" id="plannercloudbanner" style="margin-bottom:16px;border-color:var(--acc,#10b981)">
+       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+         <div style="flex:1 1 260px">
+@@ -3063,7 +3074,12 @@ function pumpCardHtml(p) {
+   if (p.compressor_running != null) tile("Kompressor", Number(p.compressor_running) ? "Går" : "Vilar");
+   if (p.duty && dutyName[p.duty]) tile("Drift", dutyName[p.duty]);
+   if (p.compressor_frequency_hz != null) tile("Frekvens", `${fmt(p.compressor_frequency_hz, 0, "")} Hz`);
+-  if (p.compressor_power_w != null) tile("El in", `${fmt(p.compressor_power_w, 0, "")} W`);
++  if (p.pump_power_source) {
++    const source = { "elmätare": "uppmätt", "drivrutin": "från pumpen", "uppskattad": "uppskattad från temperatur",
++      "avstängd": "kompressorn står still", "okänd": "värde saknas" };
++    tile("Eleffekt · " + (source[p.pump_power_source] || "okänd källa"),
++      p.pump_el_w == null ? "–" : fmt(p.pump_el_w, 0, "W"));
++  } else if (p.compressor_power_w != null) tile("El in", `${fmt(p.compressor_power_w, 0, "")} W`);
+   if (p.forward_temp != null) tile("Framledning", fmt(p.forward_temp, 1, "°C"));
+   if (p.return_temp != null) tile("Retur", fmt(p.return_temp, 1, "°C"));
+   if (p.cop_1h != null) tile("COP, senaste timmen", fmt(p.cop_1h, 1, ""));
+@@ -4018,6 +4034,11 @@ function wizardForm() {
+   });
+   document.querySelectorAll(".pick").forEach((cb) => { f.picks[cb.dataset.cat] = cb.checked; });
+   // Elmätarvalen, generisk styrning och direkt anslutning till växelriktare (samma fel som bilarna)
++  f.meters = {};
++  for (const id of ["pm_pump", "pm_loads"]) {
++    const field = document.getElementById(id);
++    if (field) f.meters[id] = Array.from(field.selectedOptions, o => o.value);
++  }
+   f.selects = {}; ["pm_main", "pm_export", "pm_second", "hp_compressor"].forEach((id) => { const e = document.getElementById(id); if (e) f.selects[id] = e.value; });
+   f.generic = {}; document.querySelectorAll(".generic-pick").forEach((cb) => { f.generic[cb.dataset.key] = cb.checked; });
+   const v = (id) => { const e = document.getElementById(id); return !e ? undefined : e.type === "checkbox" ? e.checked : e.value; };
+@@ -4067,6 +4088,10 @@ function applyWizardForm(f) {
+     if (on) on.checked = !!s.on; if (min && s.min) min.value = s.min; if (max && s.max) max.value = s.max;
+   });
+   document.querySelectorAll(".pick").forEach((cb) => { const v = (f.picks || {})[cb.dataset.cat]; if (v != null) cb.checked = !!v; });
++  for (const [id, values] of Object.entries(f.meters || {})) {
++    const field = document.getElementById(id);
++    if (field) for (const o of field.options) o.selected = values.includes(o.value);
++  }
+   Object.entries(f.selects || {}).forEach(([id, val]) => { const e = document.getElementById(id); if (e && [...e.options].some((o) => o.value === val)) e.value = val; });
+   document.querySelectorAll(".generic-pick").forEach((cb) => { const v = (f.generic || {})[cb.dataset.key]; if (v != null && cb.checked !== !!v) { cb.checked = !!v; cb.onchange && cb.onchange(); } });
+   _pendingFtw = f.ftw || null; applyFtwForm();
+@@ -4189,7 +4214,7 @@ async function runDiscovery(ev, cached) {
+   });
+   if (!(d.grid_meters || []).length) html += `<div class="note" style="margin-top:6px">Ingen hittades.</div>`;
+   // Fritt val bland alla effektsensorer i HA (issue #86), plus en valfri mätare för en annan byggnad
+-  const ps = d.power_sensors || [];
++  const ps = (d.power_sensors || []).filter(p => !/^sensor[.](byn_|smartbox_|energywizard_)/.test(p.entity));
+   const opt = (sel0) => ps.map((p) => `<option value="${esc(p.entity)}"${p.entity === sel0 ? " selected" : ""}>${esc(p.name)} (${esc(p.entity)}${p.state != null ? ", " + esc(p.state) + " " + esc(p.unit || "") : ""})</option>`).join("");
+   if (ps.length) html += `
+     <label style="display:flex;flex-direction:column;gap:4px;margin-top:12px"><span class="note">Elmätare för hela huset (valfri effektsensor, + = köper)</span>
+@@ -4197,7 +4222,16 @@ async function runDiscovery(ev, cached) {
+     <label style="display:flex;flex-direction:column;gap:4px;margin-top:8px"><span class="note">Säljeffekt (valfri – om mätaren har en egen sensor för export, t.ex. Tibber Pulses "effekt produktion"; då räknas sensorn ovan som köp)</span>
+       <select id="pm_export"><option value="">– ingen –</option>${opt("")}</select></label>
+     <label style="display:flex;flex-direction:column;gap:4px;margin-top:8px"><span class="note">Mätare för en annan byggnad (valfri, t.ex. ett annex - visas, styr inte säkringsskyddet)</span>
+-      <select id="pm_second"><option value="">– ingen –</option>${opt("")}</select></label>`;
++      <select id="pm_second"><option value="">– ingen –</option>${opt("")}</select></label>
++    <h3>Undermätare</h3>
++    <p class="note">Välj momentan eleffekt i W eller kW. Håll Ctrl eller Cmd för att välja flera eller ta bort en markering.</p>
++    <label>Värmepumpens elförbrukning
++      <select style="width:100%" multiple size="4" id="pm_pump">${opt("")}</select></label>
++    <p class="note">Valda mätare summeras. Välj totalen eller separata faser. Utan mätvärde används pumpens uppgift eller en uppskattning från framledningstemperaturen.</p>
++    <label>Andra förbrukare (en per sensor)
++      <select style="width:100%" multiple size="4" id="pm_loads">${opt("")}</select></label>
++    <p class="note">Utelämna husets huvudmätare och förbrukare som redan räknas med. Nya val ersätter hela listan i respektive fält, även manuella inställningar. Tomma fält behåller tidigare val.</p>
++    <label><input id="pm_clear" type="checkbox"> Rensa tidigare undermätare för fält som lämnats tomma</label>`;
+   html += `</div>`;
+ 
+   html += `<div class="card" style="margin-bottom:16px"><h2>💶 Elpris</h2>
+@@ -4319,6 +4353,12 @@ async function generateConfig(save) {
+   const pmMain = (document.getElementById("pm_main") || {}).value, pmSecond = (document.getElementById("pm_second") || {}).value;
+   const pmExport = (document.getElementById("pm_export") || {}).value;
+   if (pmMain) sel.power_meter = pmExport ? { driver: "import_export", entities: { import_w: pmMain, export_w: pmExport } } : { driver: "power_w", entities: { power_w: pmMain } };
++  const selectedPower = id => Array.from(document.getElementById(id)?.selectedOptions || [], o => o.value);
++  sel.clear_meters = !!document.getElementById("pm_clear")?.checked;
++  sel.pump_meter = selectedPower("pm_pump");
++  sel.loads = selectedPower("pm_loads").map(power => ({
++    power, name: (_discovered.power_sensors || []).find(p => p.entity === power)?.name || power
++  }));
+   if (pmSecond) sel.power_meter = { ...(sel.power_meter || { driver: "power_w", entities: {} }), secondary_power_w: pmSecond };
+   sel.heaters = [];
+   document.querySelectorAll(".heat-pick:checked").forEach(cb => {
+@@ -4414,6 +4454,14 @@ function openPage(id, opts) {
+ async function renderOm() {
+   const main = document.getElementById("main");
+   const st = await api("api/planner/status").catch(() => ({ active: false }));
++  if (st.local_only) {
++    main.innerHTML = `<div class="card"><h2>EnergyWizard BYN</h2>
++      <p>Planeringen körs lokalt. Home Assistant står för mätvärden och elpriser.</p>
++      <p>Molnplanering, automatisk telemetri och extern prisreserv är avstängda.</p>
++      <p>På sidan Värmepump visas om eleffekten kommer från mätaren, pumpen eller en uppskattning.</p>
++      <p>Bygger på EnergyWizard under GNU AGPL-3.0. <a href="https://github.com/hittepo/energywizard_BYN" target="_blank" rel="noopener">Källkod</a></p></div>`;
++    return;
++  }
+   const statusBox = st.active
+     ? `<div style="margin:14px 0;padding:10px 14px;border-radius:10px;border:1px solid var(--acc,#10b981);background:rgba(16,185,129,.08)">
+         <b>✅ Molnoptimeraren är aktiv (Gratis öppen beta)</b>${st.email ? ` <span class="note">· ${esc(st.email)}</span>` : ""}

@@ -1,0 +1,29 @@
+name: EnergyWizard BYN
+version: "1.0.0"
+slug: energywizard_byn
+description: Lokal planering och uppmätt elförbrukning för NIBE F730. Startar i skuggläge.
+url: "https://github.com/hittepo/energywizard_BYN"
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+homeassistant_api: true
+ingress: true
+ingress_port: 8503
+panel_icon: mdi:heat-pump
+panel_title: EnergyWizard BYN
+panel_admin: true
+map:
+  - type: addon_config
+    read_only: false
+options:
+  pump_meter: sensor.varmepump_effekt
+  price_sensor: sensor.f730_prisstyrning
+  extra_meters: []
+schema:
+  pump_meter: str
+  price_sensor: str
+  extra_meters:
+    - name: str
+      entity: str

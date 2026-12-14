@@ -1,0 +1,55 @@
+# EnergyWizard BYN för NIBE F730
+
+Öppna **EnergyWizard BYN** i Home Assistant. Originalets app heter **EnergyWizard**. De har skilda datamappar och behöver inte dela inställningar eller historik. Du kan köra BYN bredvid den befintliga installationen för att jämföra. BYN är låst i skuggläge. Pumpens inställningar och befintliga styrning lämnas orörda. Knappar för styrning i standardgränssnittet skickar inga pumpkommandon.
+
+## Installera
+
+Lägg till följande källa under **Inställningar → Appar → Installera app → ⋮ → Förråd**. Grenen efter # behöver följa med.
+
+```text
+https://github.com/hittepo/energywizard_BYN#codex/byn-f730
+```
+
+Välj **EnergyWizard BYN** och installera. Vid manuell installation kan du i stället packa upp hela mappen `energywizard_byn` under `local_apps` via Samba. Äldre system använder `addons`. Välj **Sök efter uppdateringar** i appbutiken och installera BYN under lokala appar. Se [Home Assistants guide](https://contributors.home-assistant.io/apps/first-app/).
+
+Första bygget kräver internet för basbilder, systempaket, diagram och Python-paket. Starta sedan appen. Öppna webbgränssnittet och välj **Värmepump**. Första mätningen kan dröja ett par minuter. Värden kommer från Home Assistant via Supervisor. Ingen separat HA-token behövs. Visa i sidofältet om du vill.
+
+## Effektmätare
+
+Under **Konfiguration** anger du hela entitets-ID:n. Ändra bara de fält du behöver, spara och starta om BYN.
+
+```yaml
+pump_meter: sensor.varmepump_effekt
+price_sensor: sensor.f730_prisstyrning
+extra_meters: []
+```
+
+- **pump_meter** är värmepumpens separata elmätare. Välj aktiv eleffekt i W eller kW. Ange en totalmätare eller separata faser åtskilda med kommatecken. Undvik att kombinera total och faser. Wh och kWh är energi och accepteras inte som momentan effekt.
+- **extra_meters** lägger till andra laster i fördelningen. Huvudmätare väljs separat i EnergyWizards installationsguide. Utan huvudmätare är summan av kända laster ingen komplett husmätning.
+- **price_sensor** anger sensorn för kvartspriser. F730-flödets `prisintervall` i SEK/kWh före moms stöds, liksom prissensorer med `raw_today` och `raw_tomorrow`. Kontrollera moms och elområde vid byte. Grundinställningen är SE4. En sensor med bara ögonblickspriset räcker inte för en plan.
+
+Exempel på extra mätare
+
+```yaml
+extra_meters:
+  - name: Tvättmaskin
+    entity: sensor.tvattmaskin_effekt
+  - name: Torktumlare
+    entity: sensor.torktumlare_effekt
+```
+
+Appens val av mätare används första gången och när du ändrar motsvarande lista. Val du gör i dashboarden sparas annars i appens egen `house_config.yaml`. Vid byte i dashboarden ersätts hela den valda listan. För pris har en uttryckligen vald sensor i dashboarden företräde. Förinställningen för F730 läser BT1, BT2, BT3, BT6, BT50 och verklig kompressorfrekvens. Entiteter kan justeras i husfilen under `addon_configs`.
+
+## Kontrollera värdena
+
+Jämför `sensor.byn_pump_el` med elmätaren under **Utvecklarverktyg → Tillstånd**. Attributet `källa` ska vara `elmätare` och `mätare` ska innehålla rätt sensor. Avläsningarna görs vid skilda tidpunkter. BYN uppdaterar normalt en gång per minut. Den separata elmätaren kan även omfatta fläkt, cirkulationspump och elpatron.
+
+Uppmätta 0 W är giltiga. Om ett värde saknas eller har fel enhet förkastas hela summan. BYN visar då en eventuell drivrutinsuppgift eller en tydligt märkt uppskattning när kompressorn går. Uppskattningen använder originalets temperaturkurva, som är kalibrerad på ett annat hus. Om kompressorn står still och värde saknas antas 0 W. Vid okänd drift och saknad mätning blir sensorn otillgänglig. Den äldre fördelningsgrafen kan fortfarande visa noll i det läget.
+
+## Lokal drift
+
+Den medföljande planeraren, databasen och dashboarden körs hos dig. Molnplaneraren, extern väderprognos, telemetri, fjärrloggar och extern prisreserv är avstängda. Appen har ingen publicerad nätverksport. Webben använder Ingress. Python-processerna begränsar utgående anslutningar till Supervisor och lokala processer. Det är en spärr i programvaran. Home Assistants egna integrationer, hämtning av nya börspriser och eventuell fjärråtkomst har egna beroenden. Utan nya prisintervall kan planeringen få luckor. Originalappen har egna nätverksinställningar även när BYN körs.
+
+## Källkod
+
+Modifierad utgåva av EnergyWizard, AGPL-3.0. [Källkod för tillägget](https://github.com/hittepo/energywizard_BYN/tree/codex/byn-f730/energywizard_byn). `source.tar.gz` innehåller fullständig läsbar programkod och licens. Dockerfile använder detta arkiv direkt. `runtime.patch` visar ändringarna mot [grundversionen](https://github.com/hittepo/energywizard_BYN/commit/2094faa60f0953dde1143765556614fcecf67fc9). För utveckling på distributionsgrenen, använd `git apply energywizard_byn/runtime.patch` på oförändrad grundkod och kör sedan `python energywizard_byn/build_package.py`. Höj versionsnumret före uppdatering.

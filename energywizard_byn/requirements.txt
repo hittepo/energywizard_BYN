@@ -1,0 +1,21 @@
+requests
+fastapi
+opentelemetry-api<1.46   # 1.46.0 (2026-12-04) gjorde get_logger(version, ...) nyckelordsbaserat; fastapi 0.165.1 skickar dem positionellt -> 500 på varje anrop
+psycopg[binary]>=3.3.9
+psycopg_pool>=3.3.3
+pandas
+pymodbus
+scikit-learn
+numpy<2.4            # 2.4 kräver x86-64-v2; äldre x86-processorer kraschar vid start (#202)
+urllib3
+PyYAML
+psycopg[binary] 
+psycopg_pool
+SQLAlchemy>=2.1.10
+scikit-learn==1.9.1
+paho-mqtt>=2.2.0
+lupa>=2.8            # Lua-värd för Sourcefuls FTW-drivrutiner (lua_host.py)
+websocket-client>=1.9.2  # FTW-drivrutiner med websocket (lua_host.py)
+cryptography>=51.0.1       # krypterade P1/HAN-mätare i FTW-drivrutiner (lua_host.py)
+uvicorn[standard]
+pillow
