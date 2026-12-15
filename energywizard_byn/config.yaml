@@ -1,5 +1,5 @@
 name: EnergyWizard BYN
-version: "1.4.0"
+version: "1.5.0"
 slug: energywizard_byn
 description: Lokal planering och uppmätt elförbrukning för NIBE F730. Startar i skuggläge.
 url: "https://github.com/hittepo/energywizard_BYN"

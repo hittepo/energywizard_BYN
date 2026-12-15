@@ -163,9 +163,9 @@ def test_dashboard(monkeypatch):
     import byn_control as bc
     with patch.object(bc, "set_shadow") as switch:
         assert client.post("/api/shadow", json={"active": False, "confirm_f730": True}).status_code == 200
-        switch.assert_called_once_with(False, None)
+        switch.assert_called_once_with(False, None, None)
         assert client.post("/api/shadow", json={"active": True}).status_code == 200
-        switch.assert_called_with(True, None)
+        switch.assert_called_with(True, None, None)
         switch.side_effect = bc.Blocked("F730")
         assert client.post("/api/shadow", json={"active": False, "confirm_f730": True}).status_code == 409
 
@@ -310,6 +310,7 @@ def meter_page(tmp_path, options, monkeypatch):
               sample("sensor.grid", "-150", "W"), sample("sensor.byn_pump_el", "45", "W"),
               sample("sensor.smartbox_effekt", "45", "W"), sample("sensor.energy", "3", "kWh"),
               sample("sensor.phase", "80", "W"), sample("sensor.offline", "unavailable", "W"),
+              {"entity_id":"switch.test_allow_heating", "state":"on", "attributes":{"friendly_name":"Allow Heating"}},
               sample("sensor.my_room", "21", "°C"), sample("sensor.my_supply", "32", "°C"),
               sample("sensor.my_frequency", "31", "Hz"), sample("binary_sensor.my_compressor", "on", ""),
               sample("sensor.byn_temp", "42", "°C"), sample("sensor.my_demand", "-12", "°min"),
@@ -443,7 +444,7 @@ def test_read_write_and_clear_entities(meter_page, options):
     result = client.get(api).json()
     assert result["live"] is False
     assert set(result["catalog"]) == {"sensor.my_room", "sensor.my_frequency","sensor.my_supply",
-                                      "binary_sensor.my_compressor","sensor.my_demand", TARGET}
+                                      "binary_sensor.my_compressor","sensor.my_demand", "switch.test_allow_heating", TARGET}
     draft = entity_draft(client)
     assert client.post(api, json=draft).json()["changed"] is False
     draft["entities"].update(indoor_temp="sensor.my_room", forward_temp="sensor.my_supply",
@@ -531,3 +532,261 @@ def test_offset_metadata():
     assert bc.is_offset({"entity_id":TARGET, "attributes":{"friendly_name":"Heating offset climate system 1"}})
     assert not bc.is_offset({"entity_id":"number.heat_curve_47007","attributes":{"max":15}})
     assert not bc.is_offset({"entity_id":TARGET,"attributes":{"friendly_name":"Heating offset","min":0}})
+
+@pytest.fixture
+def heat(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+    import byn_heat as bh
+    import byn_prices as bp
+    monkeypatch.setattr(bh,"OWNER",tmp_path / "live.json")
+    monkeypatch.setattr(bh,"PREVIEW",tmp_path / "shadow.json")
+    monkeypatch.setattr(bp,"DB",tmp_path / "decisions.db")
+    s = dict(bh.DEFAULT, enabled=True, rooms=["sensor.a","sensor.b"], allow="switch.test_allow_heating")
+    entities = dict(curve_offset=TARGET, degree_minutes="sensor.dm", compressor="sensor.hz",indoor_temp="sensor.a")
+    house = {"heat_pump":{"enabled":True,"driver":"ha_entities","entities":entities,"byn":s}}
+    now = datetime.now(timezone.utc)
+    def row(entity, value, unit, **attrs):
+        return {"entity_id":entity,"state":str(value),"last_reported":now.isoformat(),
+                "last_changed":now.isoformat(),"attributes":{"unit_of_measurement":unit, **attrs}}
+    states = {r["entity_id"]:r for r in (
+        row(TARGET, -2, "°C", min=-10,max=10,step=1,friendly_name="Heat Offset S1"),
+        row("sensor.a",23,"°C"),row("sensor.b",25,"°C"),row("sensor.dm",-60,"DM"),
+        row("sensor.hz",25,"Hz"),row(s["allow"],"on",None))}
+    return bh,s,house,states,now.timestamp()
+
+
+def test_byn_stop_confirmations_release_and_recovery(heat):
+    bh,s,house,states,t = heat
+    calls=[]
+    def tick():
+        return bh.execute(house,{"live":True,"revision":"test"},states,t,
+                          lambda op,val: calls.append((op,val)) or True)
+    assert tick()[0] and calls == [("offset",-10)]
+    assert tick()[0] and len(calls)==1
+    states[TARGET]["state"]="-10"
+    states["sensor.dm"]["state"]="0"
+    assert tick()[0] and len(calls)==1
+    states["sensor.dm"]["state"]="-5"
+    states["sensor.hz"]["state"]="0"
+    assert tick()[0] and len(calls)==1
+    states["sensor.dm"]["state"]="1"
+    assert tick()[0] and calls[-1]==("off",None)
+    assert tick()[0] and len(calls)==2
+    states[s["allow"]]["state"]="off"
+    states["sensor.b"]["state"]="22"
+    assert tick()[0] and len(calls)==2
+    assert bh.pending()
+    states["sensor.b"]["state"]="21"
+    assert tick()[0] and calls[-1]==("offset",-2)
+    states[TARGET]["state"]="-2"
+    assert tick()[0] and calls[-1]==("on",None)
+    states[s["allow"]]["state"]="on"
+    assert not tick()[0] and not bh.pending()
+    assert len(calls)==4
+
+
+def test_byn_heat_shadow_never_sends_or_claims(heat):
+    bh,s,house,states,t = heat
+    def tick():
+        return bh.execute(house,{"live":False,"revision":"test"},states,t,lambda *_:pytest.fail("write"))
+    assert tick()[0]
+    states["sensor.hz"]["state"]="0"
+    states["sensor.dm"]["state"]="0"
+    assert tick()[0] and bh.load(bh.PREVIEW)["phase"]=="blocked"
+    assert not bh.pending()
+    states["sensor.a"]["state"]="18"
+    assert not tick()[0] and not bh.load(bh.PREVIEW)
+
+
+def test_existing_external_block_not_released(heat):
+    bh,s,house,states,t = heat
+    states[s["allow"]]["state"]="off"
+    states["sensor.a"]["state"]="17"
+    hold,why=bh.execute(house,{"live":True,"revision":"x"},states,t,lambda *_:pytest.fail("external"))
+    assert hold and "redan av" in why and not bh.pending()
+
+
+def test_manual_switch_during_cooldown(heat):
+    bh,s,house,states,t = heat
+    calls=[]
+    def tick():
+        return bh.execute(house,{"live":True,"revision":"x"},states,t,lambda op,val:calls.append(op) or True)
+    tick()
+    states[TARGET]["state"]="-10"
+    states[s["allow"]]["state"]="off"
+    tick()
+    states[TARGET]["state"]="-2"
+    tick()
+    assert calls==["offset","offset"] and not bh.pending()
+
+
+@pytest.mark.parametrize("key,value", [("sensor.a","nan"),("sensor.dm","unknown"),("sensor.hz","unavailable"),
+                                        ("sensor.a","0"),("sensor.b",None),("sensor.hz",-1)])
+def test_bad_input_never_starts_block(heat,key,value):
+    bh,s,house,states,t = heat
+    states[key]["state"]=value
+    bh.execute(house,{"live":True,"revision":"x"},states,t,lambda *_:pytest.fail("write"))
+    assert not bh.pending()
+
+
+def test_loss_of_room_or_crossing_restart_cancels_wait(heat):
+    bh,s,house,states,t=heat
+    assert bh.average(s,states,t)==24
+    assert bh.average(s,states,t+7201) is None
+    assert bh.decide(s,"lower",22,-5,20)=="release"
+    assert bh.decide(s,"blocked",None,None,None)=="release"
+    assert bh.decide(s,"blocked",22.01,0,0)=="blocked"
+    assert bh.decide(s,None,23.99,0,0)=="idle"
+
+
+def test_scope_and_opt_in_for_nibe(heat, tmp_path, monkeypatch):
+    import byn_control as bc
+    import requests
+    bh,s,house,states,t=heat
+    cfg=tmp_path/"house.yaml"
+    cfg.write_text(yaml.safe_dump(house))
+    monkeypatch.setenv("EW_BYN_ADDON","1")
+    monkeypatch.setenv("BYN_SESSION","x")
+    monkeypatch.setenv("HOUSE_CONFIG_PATH",str(cfg))
+    monkeypatch.setattr(bc,"FILE",tmp_path/"mode")
+    monkeypatch.setattr(bh,"snapshot",lambda:states)
+    monkeypatch.setattr(bc,"_check_target",lambda *a:TARGET)
+    with pytest.raises(bc.Blocked):
+        bc.set_shadow(False,TARGET)
+    bc.set_shadow(False,TARGET,s["allow"])
+    mode=bc.status()
+    def send(r,**kwargs):
+        assert bc.permits(r)
+        bad=requests.Request("POST",r.url,json={"entity_id":"switch.foreign"}).prepare()
+        assert not bc.permits(bad)
+        bad=requests.Request("POST",bc.COMMAND,json={"entity_id":"number.dm","value":"0"}).prepare()
+        assert not bc.permits(bad)
+        response=requests.Response()
+        response.status_code=200
+        return response
+    with patch("requests.Session.send",side_effect=send) as sent:
+        assert bh.tick(house,mode,states,t)[0]
+        assert sent.call_count==1 and not bc.permits(sent.call_args.args[0])
+        assert json.loads(sent.call_args.args[0].body)=={"entity_id":TARGET,"value":"-10"}
+        states[TARGET]["state"]="-10"
+        states["sensor.dm"]["state"]="100"
+        states["sensor.hz"]["state"]="0"
+        assert bh.tick(house,mode,states,t)[0]
+        assert sent.call_count==2 and sent.call_args.args[0].url.endswith("/switch/turn_off")
+        bc.set_shadow(True)
+        assert not bc.heat_command(house,mode,"on",None)
+        assert sent.call_count==2
+
+
+def test_heat_editor_validates_and_preserves(meter_page, heat):
+    client,cfg,_=meter_page
+    bh,s,house,states,t=heat
+    data=mapped_profile(cfg)
+    view=client.get("/api/byn/heat").json()
+    assert not view["settings"]["enabled"] and view["settings"]["strategy"]=="ew"
+    body=dict(revision=view["revision"],settings=dict(s,rooms=["sensor.my_room"]),
+              compressor="sensor.my_frequency",degree_minutes="sensor.my_demand")
+    before=cfg.read_bytes()
+    for change in ({"restart":24},{"offset":-11},{"delta":0},{"allow":"switch.lamp"},
+                   {"enabled":"true"},{"rooms":[]},{"rooms":["sensor.byn_temp"]},{"rooms":["sensor.my_room"]*2}):
+        invalid=dict(body,settings=dict(body["settings"],**change))
+        assert client.post("/api/byn/heat",json=invalid).status_code==400
+        assert cfg.read_bytes()==before
+    assert client.post("/api/byn/heat",json=body).status_code==200
+    assert client.post("/api/byn/heat",json=body).status_code==409
+    updated=house_config.load_house_config(cfg)
+    assert updated["pump_meter"]==data["pump_meter"]
+    assert bh.settings(updated)==body["settings"]
+    assert "static/byn_heat.js?v=" in client.get("/").text
+
+
+@pytest.mark.parametrize("value,level,goal",[(.8,"cheap",23.),(1.,"normal",21.5),(1.2,"dear",20.),(None,"missing",21.5)])
+def test_mean_prices_feed_engine(value,level,goal,monkeypatch):
+    import byn_prices as bp
+    from gpm import GlobalPriorityManager
+    monkeypatch.setattr(GlobalPriorityManager,"_restore_compressor_lock",lambda self:None)
+    assert bp.classify(value,1.,20)==level
+    d=GlobalPriorityManager().evaluate({"car_ids":[],"temp_cheap":23,"temp_expensive":20,
+        "current_price":value,"indoor_temp":21,"outdoor_avg_5d":3,"indoor_max":24,
+        "byn_info":{"strategy":"mean","normal":21.5,"price":value,"level":level}})
+    assert d["byn_requested"]==goal and d["pump_target_temp"]==goal
+
+
+def test_prices_weight_and_gap_and_record(heat):
+    from datetime import datetime,timedelta,timezone
+    import byn_prices as bp
+    t=datetime(2026,1,1,tzinfo=timezone.utc)
+    h=t+timedelta(hours=1)
+    q,m=bp.profile([(t,t+timedelta(minutes=15),0),(t+timedelta(minutes=15),h,2)],t,h)
+    assert m==1.5 and list(q.values())==[0,2,2,2]
+    q,m=bp.profile([(t+timedelta(minutes=30),h,2)],t,h)
+    assert m is None and list(q.values())==[None,None,2,2]
+    attrs={"lagprisgrans":.8,"hogprisgrans":1.2,"prisintervall":[{"start":t.isoformat()}]}
+    assert bp.source_mean({"attributes":attrs},t)==1
+    assert bp.source_mean({"attributes":attrs},t+timedelta(days=1)) is None
+    bp.record(t,{"indoor":20})
+    bp.record(t+timedelta(minutes=10),{"indoor":21})
+    assert list(bp.history(t,h).values())==[{"indoor":21}]
+
+def test_byn_quarter_chart_and_local_plan(heat):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import MagicMock
+    import byn_prices as bp
+    bh,s,house,states,t=heat
+    day=datetime(2026,1,1,tzinfo=timezone.utc)
+    end=day+timedelta(days=1)
+    def row(i,p):
+        return day+timedelta(minutes=i*15),day+timedelta(minutes=15*(i+1)),p
+    rows=[row(i,0.5 if i==0 else 1.5 if i==95 else 1.) for i in range(96)]
+    def query(stmt,*args):
+        r=MagicMock()
+        if "elpriser" in str(stmt):
+            r.fetchall.return_value=rows
+        elif "system_settings" in str(stmt):
+            r.fetchone.return_value=(23,20,8,24)
+        else:
+            r.fetchall.return_value=[(day.timestamp(),23.6,4.,15,0,None)]
+        return r
+    db=MagicMock()
+    db.execute.side_effect=query
+    original=bp.curves(db,day,end,s)
+    assert original["original"] and len(original["points"])==96
+    assert original["points"][0]["target"]==15 and original["points"][0]["requested"] is None
+    s["strategy"]="mean"
+    info=dict(level="cheap",price=.5,mean=1.,strategy="mean")
+    bp.report(day,info,dict(byn_requested=23),23,24,24,True,"Väntar på 0 Hz.",False)
+    chart=bp.curves(db,day,end,s)
+    assert (chart["low"],chart["high"])==(.8,1.2)
+    assert chart["points"][0]["requested"]==23 and chart["points"][0]["target"] is None
+    assert chart["points"][0]["reason"]=="Väntar på 0 Hz."
+    assert chart["points"][-1]["level"]=="dear"
+    assert bp.plan(db,day,s)[0]["mode"]=="CHEAP"
+
+
+def test_byn_stockholm_time_and_dst_quarters(heat,monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+    import byn_prices as bp
+    import gpm
+    tz=ZoneInfo("Europe/Stockholm")
+    monkeypatch.setattr(nordpool,"price_timezone",lambda:tz)
+    assert gpm._local_hm(datetime(2026,1,5,13,30,tzinfo=timezone.utc))=="14:30"
+    for m,d,count in ((3,29,92),(10,25,100)):
+        start=datetime(2026,m,d,tzinfo=tz)
+        end=start+timedelta(days=1)
+        q,mean=bp.profile([(start,end,1.)],start,end)
+        assert len(q)==count and mean==1.
+
+
+def test_byn_long_idle_offset_is_still_restorable(heat):
+    bh,s,house,states,t=heat
+    states[TARGET]["last_reported"]="2025-01-01T10:00:00+00:00"
+    calls=[]
+    def tick():
+        return bh.execute(house,{"live":True,"revision":"a"},states,t,lambda op,v:calls.append((op,v)) or True)
+    tick()
+    assert calls==[("offset",-10)]
+    states[TARGET]["state"]="-10"
+    states["sensor.a"]["state"]="unavailable"
+    tick()
+    assert calls[-1]==("offset",-2)

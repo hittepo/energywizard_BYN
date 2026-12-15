@@ -2,6 +2,27 @@
 
 Öppna **EnergyWizard BYN** i Home Assistant. Originalets app heter **EnergyWizard**. De har skilda datamappar och behöver inte dela inställningar eller historik. BYN startar alltid i skuggläge. Då kan du jämföra med befintlig styrning utan att BYN ändrar pumpen.
 
+## Värmeregler och Kurvlabb i 1.5.0
+
+Öppna **Värmepump → Värmeregler** i skuggläge. Vid uppgradering fortsätter EnergyWizards tidigare regler tills du sparar. Kontrollera alla fält vid första sparningen.
+
+- **EnergyWizard** väljer billiga kvartar genom prisrangordning. I gråzonen ligger föregående läge kvar.
+- **Dygnsmedel** använder tidsvägt medelpris för varje lokalt dygn. Standardavståndet är 20 öre/kWh åt båda håll. Lägre eller lika med den undre gränsen ger billigt, högre eller lika med den övre ger dyrt. Däremellan gäller normaltemperaturen. Vid ofullständigt dygn kan F730-flödets symmetriska låg- och högprisgränser ge dagens medel. Saknas prisunderlag används normalmålet och priset markeras som saknat. Övriga skydd kan fortfarande ändra börvärdet.
+- **Kurvlabb** visar kvartspriser, färgade perioder, önskat och beräknat mål. Tryck på en kvart för att se varför målet ändrades. BYN sparar det senaste beslutet i varje kvart lokalt i tio dagar. Äldre mätvärden kan visas utan förklaring. Framtida mål är en prisplan. Vid spärr finns inget beräknat temperaturmål på kurvan.
+
+### Temperaturstyrd värmespärr för F730
+
+Funktionen är valfri. Välj rumsgivare, gradminuter, verklig kompressorfrekvens i Hz och NIBE:s **Tillåt värme**. Kurvförskjutning väljs under **Entiteter**. Alla valda rum väger lika. Använd inte en egen medelgivare tillsammans med de enskilda rummen. Förslag för första sparning är 24 °C, −10 och 22 °C. Vid inaktiv spärr används ordinarie överhettningsskydd vid sparad maxgräns.
+
+1. Vid eller över maxgränsen sparas befintlig kurvförskjutning. BYN begär den valda sänkningen och väntar på återläsning.
+2. Först när **gradminuter ≥ 0 och kompressor = 0 Hz** begär BYN att NIBE spärrar husvärme. BYN skriver aldrig gradminuter och stänger inte av kompressorn direkt. Väntan kan bli längre vid varmvattenkörning.
+3. Vid eller under återstartstemperaturen återställs tidigare kurvförskjutning, även om spärren ännu inte slagit till. Efter återläsning tillåts värme igen om BYN spärrade den. Pumpen bestämmer själv när kompressorn startar.
+4. Alla valda rum måste rapportera inom två timmar. Vid förlorat temperaturunderlag försöker BYN släppa en egen spärr när reglagen kan verifieras. Ingen ny spärr sätts vid saknade mätvärden. En redan avstängd värmetillåtelse tas inte över.
+
+**Kontrollera före aktiv drift** att bara en styrning använder dessa reglage och att pumpens driftläge tillåter ändringen. Se [NIBE F730, meny 4.2](https://assetstore.nibe.se/hcms/v2.3/entity/document/38996/storage/MDM4OTk2LzAvbWFzdGVy#page=65). BYN ändrar inte pumpens driftläge. I skuggläge testas logiken mot verkliga avläsningar, utan att förutsäga pumpens fysiska reaktion.
+
+**Vid avbrott, manuell drift, omstart eller byte till skuggläge** kan värmen förbli spärrad eller kurvan sänkt. Kontrollera alltid dessa två reglage i Home Assistant. Appen startar i skuggläge och återupptar inte skrivningar utan ny bekräftelse.
+
 ## Växla mellan skuggläge och styrning
 
 I översikten syns planens motivering, uppmätt eleffekt och det senaste loggade förslaget till kurvförskjutning. Under **Inställningar → Styrning → Skuggläge** ser du tidigare förslag. Tidsstämpeln gäller när förslaget loggades. Samma börvärde behöver inte loggas varje minut.
@@ -10,7 +31,7 @@ BYN använder EnergyWizards lokala planerare och befintliga drivrutin för Home 
 
 1. Låt skuggläget vara på för att observera. BYN läser mätvärden och loggar förslag utan att styra pumpen.
 2. När du själv vill växla ansvarar du för att bara ett system styr. BYN kontrollerar eller ändrar inte Node-RED:s reglage. Om Node-RED levererar priser kan flödet fortsätta i sitt eget skuggläge.
-3. Välj **Stäng av skuggläge** i översikten eller använd reglaget under **Inställningar → Styrning**. Bekräfta med **Aktivera F730-styrning**. Kontrollera entitets-ID:t i dialogen. BYN får bara ändra den bekräftade kurvförskjutningen. Andra enheter, varmvatten och elpatron får inga styrkommandon från BYN.
+3. Välj **Stäng av skuggläge** i översikten eller använd reglaget under **Inställningar → Styrning**. Bekräfta med **Aktivera F730-styrning**. Kontrollera entitets-ID:t i dialogen. BYN får ändra den bekräftade kurvförskjutningen och, enbart vid vald värmespärr, det separat bekräftade reglaget Tillåt värme. Andra enheter, varmvatten och elpatron får inga styrkommandon från BYN.
 4. Välj **Slå på skuggläge** för att stoppa nya kommandon. Vid omstart av appen aktiveras skuggläget igen. Pumpen behåller den senast inställda förskjutningen.
 
 ## Installera
