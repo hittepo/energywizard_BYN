@@ -198,10 +198,10 @@ index 0000000..b16a4a0
 +    return state["live"] and state["revision"] == _scope.get() and state["entity"] == body["entity_id"]
 diff --git a/smartbox/byn_heat.py b/smartbox/byn_heat.py
 new file mode 100644
-index 0000000..c028222
+index 0000000..32842b3
 --- /dev/null
 +++ b/smartbox/byn_heat.py
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,334 @@
 +"""BYN's optional room-temperature latch. Never writes degree minutes or compressor state."""
 +from datetime import datetime
 +import hashlib
@@ -210,12 +210,13 @@ index 0000000..c028222
 +import os
 +from pathlib import Path
 +import re
++import statistics
 +import time
 +
 +import byn_control as bc
 +
 +DEFAULT = dict(strategy="ew", delta=20, normal=21.5, maximum=24., restart=22., offset=-10,
-+               enabled=False, rooms=[], allow="")
++               enabled=False, rooms=[], allow="", humidity_sensors=[], humidity_boost=False)
 +OWNER = Path("/data/byn-heat-owner.json")
 +PREVIEW = Path("/run/byn-heat-preview.json")
 +
@@ -250,6 +251,12 @@ index 0000000..c028222
 +        raise ValueError("Välj varje rumsgivare en gång.")
 +    if s["enabled"] and (not s["rooms"] or not re.fullmatch(r"switch\.[a-z0-9_]+", s["allow"])):
 +        raise ValueError("Välj rumsgivare och NIBE:s Tillåt värme.")
++    ids = s["humidity_sensors"]
++    if (type(s["humidity_boost"]) is not bool or not isinstance(ids, list)
++            or any(not _humidity_id(e) for e in ids) or len(set(ids)) != len(ids)):
++        raise ValueError("Välj varje luftfuktighetsgivare en gång.")
++    if s["humidity_boost"] and not ids:
++        raise ValueError("Välj en luftfuktighetsgivare eller stäng av fuktkompenseringen.")
 +
 +
 +def supports(s, entities, states):
@@ -279,12 +286,48 @@ index 0000000..c028222
 +    return None
 +
 +
++def _humidity_id(entity):
++    return (isinstance(entity, str) and bool(re.fullmatch(r"sensor\.[a-z0-9_]+", entity))
++            and not entity.startswith(("sensor.byn_", "sensor.smartbox_", "sensor.energywizard_")))
++
++
++def is_humidity(row):
++    attrs = row.get("attributes") or {}
++    return (_humidity_id(row.get("entity_id")) and attrs.get("device_class") == "humidity"
++            and attrs.get("unit_of_measurement") == "%")
++
++
++def humidity_value(row, now):
++    if not is_humidity(row) or isinstance(row.get("state"), bool):
++        return None
++    value = _reading(row, now, 7200)
++    return value if value is not None and 0 <= value <= 100 else None
++
++
++def humidity(s, states, now):
++    """Use only the explicitly selected group. Never infer humidity from a temperature ID."""
++    values = []
++    for entity in s["humidity_sensors"]:
++        row = states.get(entity) or {}
++        value = humidity_value(row, now)
++        if value is None or row.get("entity_id") != entity:
++            return None
++        values.append(value)
++    return round(statistics.median(values), 1) if values else None
++
++
++def room_value(row, now):
++    v = _reading(row, now, 7200)
++    if v is not None and 5 <= v <= 40 and (row.get("attributes") or {}).get("unit_of_measurement") in ("°C", "℃", "C"):
++        return v
++    return None
++
++
 +def average(s, states, now):
 +    values = []
 +    for e in s["rooms"]:
-+        r = states.get(e) or {}
-+        v = _reading(r, now, 7200)
-+        if v is None or not 5 <= v <= 40 or (r.get("attributes") or {}).get("unit_of_measurement") not in ("°C", "℃", "C"):
++        v = room_value(states.get(e) or {}, now)
++        if v is None:
 +            return None
 +        values.append(v)
 +    return math.fsum(values) / len(values) if values else None
@@ -495,7 +538,7 @@ index 0000000..c028222
 +        return True, f"Värmespärren saknar bekräftelse ({type(exc).__name__}). Kontrollera pumpen."
 diff --git a/smartbox/byn_prices.py b/smartbox/byn_prices.py
 new file mode 100644
-index 0000000..37cee22
+index 0000000..9d98c97
 --- /dev/null
 +++ b/smartbox/byn_prices.py
 @@ -0,0 +1,226 @@
@@ -600,7 +643,7 @@ index 0000000..37cee22
 +    if abs(goal-final) < .05:
 +        return "Följer valt temperaturmål."
 +    for msg in reversed(actions.get("log") or []):
-+        if any(tag in msg for tag in ("(HUS)", "(BORTA)", "(WATCHDOG)", "(KOMPRESSOR)", "(HUSVÄRME)", "(PEAK)")):
++        if any(tag in msg for tag in ("(HUS)", "(BORTA)", "(WATCHDOG)", "(KOMPRESSOR)", "(HUSVÄRME)", "(PEAK)", "💧 Fukt:")):
 +            if "inaktiverat" in msg or ("(PEAK)" in msg and "STRYPER VÄRMEPUMP" not in msg):
 +                continue
 +            if "(KOMPRESSOR)" in msg and "börvärde" not in msg:
@@ -817,7 +860,7 @@ index 69e1468..042c040 100644
  
  def estimate_cop(forward_c, brine_in_c):
 diff --git a/smartbox/gpm.py b/smartbox/gpm.py
-index 8ede207..dcf1a8e 100644
+index 8ede207..e4943ae 100644
 --- a/smartbox/gpm.py
 +++ b/smartbox/gpm.py
 @@ -481,7 +481,11 @@ class GlobalPriorityManager:
@@ -880,6 +923,28 @@ index 8ede207..dcf1a8e 100644
                  else:
                      # Sol väntas (nästa dagsljus): den värmer huset genom fönstren, så nattens/morgonens lagring blir mindre
                      # och ingen extra överladdning görs (2026-11-04: lagrat till 23,3 °C inför en solig dag).
+@@ -1735,14 +1755,18 @@ class GlobalPriorityManager:
+         # 55% RH eller lägre: ingen ändring. 75% eller mer: +1.0°C. Linjärt däremellan.
+         # Hoppar över bortaläge och när Prio 5 stoppar värmen för att det är för varmt inne.
+         indoor_hum = state.get('indoor_humidity')
+-        if (indoor_hum is not None and not state.get('away_mode_active')
++        if (indoor_hum is not None and (not byn or state.get("byn_humidity_boost") is True)
++                and not state.get('away_mode_active')
+                 and not getattr(self, 'prio5_hysteresis_active', False)
+                 and actions.get("pump_target_temp") is not None):
+             hum_boost = round(max(0.0, min(1.0, (indoor_hum - 55.0) / 20.0)), 1)
+             if hum_boost > 0:
+                 _cap = max(actions["pump_target_temp"], state.get('indoor_max', 22.5))
+-                actions["pump_target_temp"] = min(actions["pump_target_temp"] + hum_boost, _cap)
+-                actions["log"].append(f"💧 Fukt: Luftfuktigheten är {indoor_hum:.0f}% (fuktig luft känns kallare). Höjer måltemperaturen +{hum_boost}°C.")
++                before = actions["pump_target_temp"]
++                actions["pump_target_temp"] = min(before + hum_boost, _cap)
++                applied = round(actions["pump_target_temp"] - before, 1)
++                if applied > 0:
++                    actions["log"].append(f"💧 Fukt: Luftfuktighet {indoor_hum:.1f} %. Fuktkompensering höjer beräknat mål med {applied:.1f} °C.")
+ 
+         # --- GENERISK SPEGLING (EnergyWizard Open, Fas 2) ---
+         # actions['<bil>_limit_a'] (Prio 3/3.5, satta ovan) är fortfarande
 diff --git a/smartbox/ha_publisher.py b/smartbox/ha_publisher.py
 index 7c11196..7ee817a 100644
 --- a/smartbox/ha_publisher.py
@@ -943,7 +1008,7 @@ index 72a50e8..6f1488a 100644
              **hot_water_power.log_fields(p),
              "hot_water_boost_active": p.get('hot_water_boost_active') if type(p.get('hot_water_boost_active')) is bool else None,
 diff --git a/smartbox/main.py b/smartbox/main.py
-index d6b5df4..f37c6ef 100644
+index d6b5df4..c3cc4ed 100644
 --- a/smartbox/main.py
 +++ b/smartbox/main.py
 @@ -537,6 +537,7 @@ indoor_temp          = None  # FIX: för-initieras så pumpen offline vid uppsta
@@ -992,14 +1057,33 @@ index d6b5df4..f37c6ef 100644
              except Exception:
                  pass
              def _support_rate_now():
-@@ -2417,6 +2418,14 @@ while True:
-                     notifier.alert_indoor_temp_sensor_offline()
-                     ha_temp_alert_sent = True
+@@ -2357,10 +2358,17 @@ while True:
+             indoor_low2 = (sum(_low) / len(_low)) if _low else None
  
+             # Luftfuktighet: median (>=3 sensorer) annars medel; sparas i ha_temps så loggern tar med den.
+-            ha_hums = homeassistant.read_humidities()
+-            hums = [h for h in ha_hums.values() if isinstance(h, (int, float)) and 0 < h <= 100]
+-            if hums:
+-                ha_temps["indoor_humidity"] = round(statistics.median(hums) if len(hums) >= 3 else sum(hums) / len(hums), 1)
 +            _byn_info, _byn_heat, _byn_avg = {}, {}, None
 +            if os.getenv("EW_BYN_ADDON") == "1":
 +                import byn_heat, byn_prices
 +                _byn_heat = byn_heat.settings(house_cfg)
++                ha_hums = {}
++                ha_temps["indoor_humidity"] = byn_heat.humidity(_byn_heat, homeassistant._states_cache, time.time())
++            else:
++                ha_hums = homeassistant.read_humidities()
++                hums = [h for h in ha_hums.values() if isinstance(h, (int, float)) and 0 < h <= 100]
++                if hums:
++                    ha_temps["indoor_humidity"] = round(statistics.median(hums) if len(hums) >= 3 else sum(hums) / len(hums), 1)
+             for _k in ("matter_1", "matter_2", "matter_3", "esp"):
+                 ha_temps[f"hum_{_k}"] = ha_hums.get(_k)
+ 
+@@ -2417,6 +2425,11 @@ while True:
+                     notifier.alert_indoor_temp_sensor_offline()
+                     ha_temp_alert_sent = True
+ 
++            if _byn_heat:
 +                _byn_avg = byn_heat.average(_byn_heat, homeassistant._states_cache, time.time())
 +                if _byn_avg is not None:
 +                    indoor_temp = _byn_avg
@@ -1007,19 +1091,20 @@ index d6b5df4..f37c6ef 100644
              # Thermia ger water_temp_top, övriga drivrutiner (NIBE, HeishaMon, generisk) water_temp (#145)
              water_temp   = (pump_data.get("water_temp_top") if pump_data.get("water_temp_top") is not None
                              else pump_data.get("water_temp")) if pump_data else None
-@@ -2861,6 +2870,11 @@ while True:
+@@ -2861,6 +2874,12 @@ while True:
                      for _c in car_ids
                  }), 'has_spa': HAS_SPA,
              }
 +            if _byn_info:
 +                gpm_state["byn_info"] = _byn_info
++                gpm_state["byn_humidity_boost"] = _byn_heat["humidity_boost"] is True
 +                gpm_state["byn_latch"] = _byn_heat["enabled"] and _byn_avg is not None
 +                if (house_cfg.get("heat_pump") or {}).get("byn"):
 +                    gpm_state["indoor_max"] = _byn_heat["maximum"]
              _process_charge_now_timeouts(all_overrides, car_soc)
              for _c in car_ids:      # per bil: <bil>_soc, _connected, _phases ... (samma nycklar gpm alltid läst)
                  gpm_state.update({
-@@ -3315,11 +3329,20 @@ while True:
+@@ -3315,11 +3334,20 @@ while True:
  
              # Pump Setpoint
              ov_smart_mode = all_overrides.get("pump_smart_mode", "auto")
@@ -1040,7 +1125,7 @@ index d6b5df4..f37c6ef 100644
                  actual_pump_setpoint = pump_data.get("room_temp_setpoint") if pump_data else None
                  needs_update = False
                  # #865: logga bara journalavvikelse när vi redan skickat detta börvärde i ett tidigare varv
-@@ -3339,11 +3362,19 @@ while True:
+@@ -3339,11 +3367,19 @@ while True:
                  elif last_sent_temp != current_chosen_temp:
                      needs_update = True
                  
@@ -1062,7 +1147,7 @@ index d6b5df4..f37c6ef 100644
              else:
                  ov_pump_mode = all_overrides.get("pump_operating_mode", "auto")
                  try:
-@@ -3395,6 +3426,11 @@ while True:
+@@ -3395,6 +3431,11 @@ while True:
                      solar_limit_debounce_counter = 0
  
              # Spabad
@@ -1074,7 +1159,7 @@ index d6b5df4..f37c6ef 100644
              new_spa_target = gpm_actions["spa_target"]
              new_spa_eco = gpm_actions["spa_eco"]
              actual_spa_target = gecko_data.get("target_temp") if gecko_data else None
-@@ -3572,7 +3608,12 @@ while True:
+@@ -3572,7 +3613,12 @@ while True:
  
              # COP Estimering
              cop = None
@@ -1088,7 +1173,7 @@ index d6b5df4..f37c6ef 100644
              if pump_data and pump_data.get("compressor_running") == 1:
                  cop = energy_balance.estimate_cop(pump_data.get("forward_temp"), pump_data.get("brine_in_temp"))
                  # Saknas framledning eller köldbärare (givare ur) är COP och värmeeffekt okända, inte uppskattade på 0 °C
-@@ -3693,7 +3734,7 @@ while True:
+@@ -3693,7 +3739,7 @@ while True:
                  avg_hl1, avg_hl2, avg_hl3, avg_tot,  # Använder Tibber faser för loggning här
                  consumed_kwh, current_kwh,
                  cloud_cover, wind_speed, avg_net, wind_dir,
@@ -1097,7 +1182,7 @@ index d6b5df4..f37c6ef 100644
                      battery_plan_id=((_battery.get("plan") or {}).get("plan_id")
                                       if battery_cfg["control"] == "styr" and battery_cfg.get("plan") else None),
                      battery_plan_rule=_battery.get("decision_rule")), ha_temps,
-@@ -3731,6 +3772,11 @@ while True:
+@@ -3731,8 +3777,16 @@ while True:
              try:
                  _r1 = lambda v, n=1: round(float(v), n) if v is not None else None
                  _pub = {
@@ -1107,8 +1192,14 @@ index d6b5df4..f37c6ef 100644
 +                         "device_class": "power", "state_class": "measurement",
 +                         "källa": _pump_source, "mätare": list(_meters)}),
                      "sensor.smartbox_inomhustemp": (_r1(indoor_temp), {"friendly_name": "Smartbox Inomhustemperatur", "unit_of_measurement": "°C", "device_class": "temperature", "state_class": "measurement"}),
-                     "sensor.smartbox_luftfuktighet": (_r1(ha_temps.get("indoor_humidity")), {"friendly_name": "Smartbox Luftfuktighet", "unit_of_measurement": "%", "device_class": "humidity", "state_class": "measurement"}),
+-                    "sensor.smartbox_luftfuktighet": (_r1(ha_temps.get("indoor_humidity")), {"friendly_name": "Smartbox Luftfuktighet", "unit_of_measurement": "%", "device_class": "humidity", "state_class": "measurement"}),
++                    "sensor.smartbox_luftfuktighet": (
++                        "unavailable" if _byn_heat and ha_temps.get("indoor_humidity") is None
++                        else _r1(ha_temps.get("indoor_humidity")),
++                        {"friendly_name": "Smartbox Luftfuktighet", "unit_of_measurement": "%", "device_class": "humidity", "state_class": "measurement"}),
                      "sensor.smartbox_elpris": (_r1(current_price, 3), {"friendly_name": "Smartbox Elpris", "unit_of_measurement": f"{nordpool.cost_settings()['symbol']}/kWh", "icon": "mdi:cash", "nasta_pris": _r1(next_price, 3)}),
+                     "sensor.smartbox_maltemperatur": (_r1(current_chosen_temp / 10.0), {"friendly_name": "Smartbox Måltemperatur", "unit_of_measurement": "°C", "device_class": "temperature", "state_class": "measurement"}),
+                     "sensor.smartbox_framledning": (_r1(forward_temp), {"friendly_name": "Smartbox Framledning", "unit_of_measurement": "°C", "device_class": "temperature", "retur": _r1(return_temp), "beraknad": _r1(calc_forward)}),
 diff --git a/smartbox/nordpool.py b/smartbox/nordpool.py
 index 2d21cf1..98bba26 100644
 --- a/smartbox/nordpool.py
@@ -1305,7 +1396,7 @@ index 8779065..dfba0b0 100644
      import sys
      import threading
 diff --git a/webdashboard/app.py b/webdashboard/app.py
-index 2237d9c..667dcbf 100644
+index 2237d9c..4f68739 100644
 --- a/webdashboard/app.py
 +++ b/webdashboard/app.py
 @@ -197,7 +197,8 @@ app = FastAPI(title="EnergyWizard Webdashboard")
@@ -1454,7 +1545,37 @@ index 2237d9c..667dcbf 100644
              "final": nordpool.price_final_mode(),
              "current_entity": ew_settings.get("price_current_entity") or "",
              "includes_vat": nordpool.prices_include_vat() if nordpool.price_source() == "ha_nordpool" else
-@@ -1687,15 +1740,25 @@ async def me(request: Request):
+@@ -1479,11 +1532,18 @@ async def sensors_get(request: Request):
+             room = bool(_INDOOR_HINT.search(text_)) and not _NOT_ROOM.search(text_) and not _OUTDOOR_HINT.search(text_)
+             temps.append({"entity": e, "name": name, "value": val, "suggest_indoor": room and val is not None and 10 <= val <= 30,
+                           "suggest_outdoor": bool(_OUTDOOR_HINT.search(text_)) and not _NOT_ROOM.search(text_)})
+-        elif dc == "humidity" or (unit == "%" and re.search(r"humid|fukt", text_, re.I)):
++        elif byn_heat.is_humidity(st):
+             hums.append({"entity": e, "name": name, "value": val})
+     temps.sort(key=lambda x: (not x["suggest_indoor"], not x["suggest_outdoor"], x["name"].lower()))
+     hums.sort(key=lambda x: x["name"].lower())
+-    return {"ok": True, "temperatures": temps, "humidities": hums, "selected": homeassistant.sensor_config()}
++    selected = homeassistant.sensor_config()
++    byn = os.getenv("EW_BYN_ADDON") == "1"
++    if byn:
++        # Ignore legacy, implicitly matched humidity fields, including saved battery IDs.
++        selected = dict(selected, indoor=[{k:v for k,v in item.items() if k != "humidity"}
++                                          for item in selected.get("indoor") or []])
++    return {"ok": True, "temperatures": temps, "humidities": [] if byn else hums, "selected": selected,
++            "byn": byn}
+ 
+ 
+ @app.post("/api/sensors")
+@@ -1511,7 +1571,7 @@ async def sensors_set(request: Request):
+             key = f"in_{n}"
+         used.add(key)
+         s = {"key": key, "entity": e, "label": str(item.get("label") or prev.get("label") or e)[:60]}
+-        if ent_ok(item.get("humidity")):
++        if os.getenv("EW_BYN_ADDON") != "1" and ent_ok(item.get("humidity")):
+             s["humidity"] = item["humidity"]
+         try:
+             off = float(str(item.get("offset") or 0).replace(",", "."))
+@@ -1687,15 +1747,25 @@ async def me(request: Request):
          return {"role": role, "user": user, "pages": [INSTALLS_PAGE], "mode": "fleet",
                  "default_page": "installationer",
                  "currency": c["currency"], "currency_symbol": c["symbol"]}
@@ -1482,7 +1603,7 @@ index 2237d9c..667dcbf 100644
              "version": os.environ.get("APP_VERSION", "").strip() or None,
              "currency": c["currency"], "currency_symbol": c["symbol"]}
  
-@@ -1815,6 +1878,8 @@ async def overview(request: Request):
+@@ -1815,6 +1885,8 @@ async def overview(request: Request):
          "has_heat_pump": _has_heat_pump(),
          "has_indoor_sensor": row.get("indoor_temp") is not None,
          "planner_cloud": _planner_cloud_status(),
@@ -1491,7 +1612,7 @@ index 2237d9c..667dcbf 100644
          "sthlm_time": str(row["sthlm_time"]),
          "price_24h": [{"t": r[0].isoformat(), "p": float(r[1])} for r in price_hist],
          "heat_battery": _heat_battery(row),
-@@ -1867,6 +1932,8 @@ def _pump_block(row, duty_today=None):
+@@ -1867,6 +1939,8 @@ def _pump_block(row, duty_today=None):
              "compressor_running": row.get("compressor_running"),
              "compressor_frequency_hz": _n(row.get("compressor_frequency_hz")),
              "compressor_power_w": _n(row.get("compressor_power_w")),
@@ -1500,7 +1621,7 @@ index 2237d9c..667dcbf 100644
              "heat_produced_kwh_1h": produced, "electric_used_kwh_1h": used,
              "cop_1h": round(produced / used, 1) if produced is not None and used is not None and used >= 0.05 else None,
              "cop_est": _n(row.get("cop")),
-@@ -2832,6 +2899,11 @@ async def api_curves(day: int = 0):
+@@ -2832,6 +2906,11 @@ async def api_curves(day: int = 0):
      tz = installation_timezone()
      d0 = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=day)
      d1 = d0 + timedelta(days=1)
@@ -1512,7 +1633,7 @@ index 2237d9c..667dcbf 100644
      f = lambda v: round(float(v), 2) if v is not None else None
      hours = {}
      with ENGINE.connect() as c:
-@@ -3485,6 +3557,31 @@ def _build_house_config_yaml(sel: dict) -> str:
+@@ -3485,6 +3564,31 @@ def _build_house_config_yaml(sel: dict) -> str:
              lines.append("    # power_w_invert: true   # om mätaren visar EXPORT som positivt")
          if pm.get("secondary_power_w") and re.fullmatch(r"sensor\.[a-z0-9_]+", str(pm["secondary_power_w"])):
              lines.append(f"  secondary_power_w: {pm['secondary_power_w']}   # annan byggnad - visas, styr inte säkringsskyddet")
@@ -1544,7 +1665,7 @@ index 2237d9c..667dcbf 100644
      lines += ["", "fuse:", "  main_fuse_a: 25  # FYLL I - din huvudsäkring i Ampere"]
      heaters = []
      for item in sel.get("heaters") or []:
-@@ -3599,6 +3696,35 @@ def _config_writable() -> bool:
+@@ -3599,6 +3703,35 @@ def _config_writable() -> bool:
      return os.environ.get("HOUSE_CONFIG_WRITABLE") == "1" and os.access(HOUSE_CONFIG_FILE, os.W_OK)
  
  
@@ -1580,7 +1701,7 @@ index 2237d9c..667dcbf 100644
  @app.get("/api/house-config-status")
  async def api_house_config_status(request: Request):
      role, _ = AUTH.session(request)
-@@ -3746,7 +3872,7 @@ def _index_html() -> str:
+@@ -3746,7 +3879,7 @@ def _index_html() -> str:
      """index.html med versionsmärkta app.js/style.css/wd2 (?v=innehållets hash). #167: Home Assistant-appen på iOS visade en
      sparad, gammal style.css trots Cache-Control: no-cache - ett nytt filnamn per version hämtas alltid på nytt."""
      import hashlib
@@ -1591,10 +1712,10 @@ index 2237d9c..667dcbf 100644
      if _INDEX_CACHE["key"] != key:
 diff --git a/webdashboard/byn_entities.py b/webdashboard/byn_entities.py
 new file mode 100644
-index 0000000..720f05c
+index 0000000..5992020
 --- /dev/null
 +++ b/webdashboard/byn_entities.py
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,179 @@
 +"""Local BYN editor for the Home Assistant heat-pump driver."""
 +import hashlib
 +import re
@@ -1611,7 +1732,7 @@ index 0000000..720f05c
 +KEYS = (*TEMPERATURES, "compressor", "degree_minutes", "curve_offset")
 +
 +
-+def _catalog(rows=None):
++def _catalog(rows=None, *, heat_time=None):
 +    result = {}
 +    for row in (ha_states() if rows is None else rows):
 +        entity = row.get("entity_id") or ""
@@ -1622,6 +1743,10 @@ index 0000000..720f05c
 +        name = str(attrs.get("friendly_name") or entity)
 +        unit = str(attrs.get("unit_of_measurement") or "")
 +        text = f"{entity} {name}".casefold()
++        if heat_time is not None and byn_heat.is_humidity(row):
++            result[entity] = {"name": name, "unit": unit, "fields": ["humidity"],
++                              "value": byn_heat.humidity_value(row, heat_time)}
++            continue
 +        if byn_heat.is_allow(row):
 +            fields = ["allow"]
 +        elif entity.startswith("switch."):
@@ -1643,6 +1768,8 @@ index 0000000..720f05c
 +        state = str(row.get("state") or "")[:45]
 +        result[entity] = {"name": name, "unit": unit, "fields": fields,
 +                          "value": None if state in ("unknown", "unavailable", "") else state}
++        if heat_time is not None and "indoor_temp" in fields:
++            result[entity]["value"] = byn_heat.room_value(row, heat_time)
 +    return result
 +
 +
@@ -1705,9 +1832,11 @@ index 0000000..720f05c
 +    cfg, view = _view(Path(path).read_bytes())
 +    rows = ha_states()
 +    s = byn_heat.settings(cfg)
-+    return dict(view, settings=s, catalog=_catalog(rows), live=byn_control.status()["live"],
++    states = {r["entity_id"]: r for r in rows}
++    now = time.time()
++    return dict(view, settings=s, catalog=_catalog(rows, heat_time=now), live=byn_control.status()["live"],
 +                saved=bool(cfg["heat_pump"].get("byn")), pending=byn_heat.pending(),
-+                average=byn_heat.average(s, {r["entity_id"]:r for r in rows}, time.time()))
++                average=byn_heat.average(s, states, now), humidity=byn_heat.humidity(s, states, now))
 +
 +
 +def save_heat(path, body, engine=None):
@@ -1732,7 +1861,7 @@ index 0000000..720f05c
 +        if body["revision"] != old["revision"]:
 +            raise Conflict("Husfilen har ändrats. Läs in sidan igen.")
 +        rows = ha_states()
-+        choices = _catalog(rows)
++        choices = _catalog(rows, heat_time=time.time())
 +        entities = dict(cfg["heat_pump"].get("entities") or {})
 +        for k in ("degree_minutes","compressor"):
 +            v = body[k]
@@ -1746,6 +1875,8 @@ index 0000000..720f05c
 +                entities.pop(k, None)
 +        if any("indoor_temp" not in choices.get(r, {}).get("fields", ()) for r in s["rooms"]):
 +            raise Invalid("Välj rumsgivare i °C från Home Assistant.")
++        if any("humidity" not in choices.get(r, {}).get("fields", ()) for r in s["humidity_sensors"]):
++            raise Invalid("Välj luftfuktighetsgivare med mätklass humidity och enhet % i Home Assistant.")
 +        if s["allow"] and "allow" not in choices.get(s["allow"], {}).get("fields", ()):
 +            raise Invalid("Välj NIBE:s Tillåt värme.")
 +        cfg["heat_pump"].update(entities=entities, byn=s)
@@ -1940,7 +2071,7 @@ index 0000000..3de0d2e
 +        if tmp is not None:
 +            tmp.unlink(missing_ok=True)
 diff --git a/webdashboard/static/app.js b/webdashboard/static/app.js
-index bf83410..542f650 100644
+index bf83410..48e2136 100644
 --- a/webdashboard/static/app.js
 +++ b/webdashboard/static/app.js
 @@ -650,6 +650,16 @@ async function renderOversikt() {
@@ -2066,7 +2197,24 @@ index bf83410..542f650 100644
      + (d.actions.length ? `<div class="note" style="margin-bottom:6px">Hade gjort (senaste först):</div>` + d.actions.slice(0, 30).map((a) =>
        `<div style="display:flex;flex-wrap:wrap;column-gap:12px;padding:6px 0;border-top:1px solid var(--line)"><span class="note" style="min-width:120px">${esc(a.ts)}</span>
          <span style="flex:1 1 220px;min-width:0;overflow-wrap:anywhere"><b>${esc(a.what)}</b> <span class="note">${esc(a.detail || "")}</span></span></div>`).join("")
-@@ -2897,9 +2974,11 @@ async function mountPriceSource(slotId, country) {
+@@ -2667,7 +2744,7 @@ async function mountSensorSettings() {
+   const sel = {}; (d.selected.indoor || []).forEach((x) => sel[x.entity] = x);
+   const num = (v) => v == null ? "–" : `${String(v).replace(".", ",")} °C`;
+   // Fuktgivaren på samma enhet hittas på namnet (…_temperature -> …_humidity)
+-  const humFor = (e) => { const base = e.replace(/_(temperature|temperatur|temp)(_\d+)?$/, "");
++  const humFor = (e) => { if (d.byn) return ""; const base = e.replace(/_(temperature|temperatur|temp)(_\d+)?$/, "");
+     const h = d.humidities.find((x) => x.entity.startsWith(base) && /humid|fukt/.test(x.entity)); return h ? h.entity : ""; };
+   const anySel = Object.keys(sel).length > 0;
+   const rows = d.temperatures.map((t) => {
+@@ -2686,6 +2763,7 @@ async function mountSensorSettings() {
+   const outdoor = d.selected.outdoor || (d.temperatures.find((t) => t.suggest_outdoor) || {}).entity || "";
+   body.innerHTML = `
+     <div class="note" style="margin-bottom:6px">${d.temperatures.length} temperaturgivare i Home Assistant${anySel ? "" : " - förslagen är förkryssade, kontrollera och spara"}.</div>
++    ${d.byn?'<p class="note">Välj luftfuktighetsgivare separat under Värmepump → Värmeregler → Luftfuktighet.</p>':""}
+     <input id="sensfilter" placeholder="Sök givare…" style="width:100%;margin-bottom:6px">
+     <div id="senslist" style="max-height:420px;overflow-y:auto">${rows || `<div class="note">Inga temperaturgivare hittades.</div>`}</div>
+     <label style="display:flex;flex-direction:column;gap:4px;margin-top:12px"><span class="note">Utegivare (annars används värmepumpens)</span>
+@@ -2897,9 +2975,11 @@ async function mountPriceSource(slotId, country) {
    if (!slot) return;
    slot.innerHTML = `<div class="note">Letar efter prissensorer i Home Assistant…</div>`;
    let d;
@@ -2079,7 +2227,7 @@ index bf83410..542f650 100644
    const npAuto = ["NO", "DK", "FI", "EE", "LV", "LT", "DE", "NL", "BE", "AT", "FR", "PL", "GB"].includes(country);
    const opts = [`<option value="">${country && country !== "SE" ? (npAuto ? "Standard: Nord Pool (automatiskt)" : "Ingen vald") : "Standard: elprisetjustnu.se (Sverige)"}</option>`]
      .concat(d.entities.map((e) => `<option value="${esc(e.entity_id)}"${e.entity_id === d.selected ? " selected" : ""}>${esc(e.name)} · ${esc(e.integration)}${e.unit ? " · " + esc(e.unit) : ""}</option>`))
-@@ -3063,7 +3142,12 @@ function pumpCardHtml(p) {
+@@ -3063,7 +3143,12 @@ function pumpCardHtml(p) {
    if (p.compressor_running != null) tile("Kompressor", Number(p.compressor_running) ? "Går" : "Vilar");
    if (p.duty && dutyName[p.duty]) tile("Drift", dutyName[p.duty]);
    if (p.compressor_frequency_hz != null) tile("Frekvens", `${fmt(p.compressor_frequency_hz, 0, "")} Hz`);
@@ -2093,7 +2241,7 @@ index bf83410..542f650 100644
    if (p.forward_temp != null) tile("Framledning", fmt(p.forward_temp, 1, "°C"));
    if (p.return_temp != null) tile("Retur", fmt(p.return_temp, 1, "°C"));
    if (p.cop_1h != null) tile("COP, senaste timmen", fmt(p.cop_1h, 1, ""));
-@@ -3123,6 +3207,8 @@ async function renderVarmepump() {
+@@ -3123,6 +3208,8 @@ async function renderVarmepump() {
        <div style="font-size:1.1rem;font-weight:700">♨️ Värmepump</div>
        <div class="note" style="margin-top:4px">Ute ${fmt(d.outdoor_temp, 1, "°C")} · Inne ${fmt(d.indoor_temp, 1, "°C")} (mål ${fmt(d.indoor_target, 1, "°C")})</div>
      </div>
@@ -2102,7 +2250,7 @@ index bf83410..542f650 100644
      ${pumpCardHtml(d.pump)}
      <div class="card" style="margin-bottom:16px" id="pumpmodes"><h2>🔥 Driftläge, senaste 24 timmarna</h2><div class="note">Laddar…</div></div>
      <div class="card" style="margin-bottom:16px">
-@@ -3205,6 +3291,7 @@ async function renderVarmepump() {
+@@ -3205,6 +3292,7 @@ async function renderVarmepump() {
      await postAction("api/settings-action", { key: "temp_expensive", value: parseFloat(document.getElementById("tempexpensive").value) });
      renderVarmepump();
    };
@@ -2110,7 +2258,7 @@ index bf83410..542f650 100644
    mountTemperaturesOnPump();
  }
  
-@@ -3821,6 +3908,7 @@ function wireSettingsNav() {
+@@ -3821,6 +3909,7 @@ function wireSettingsNav() {
  async function renderInstallningar() {
    const main = document.getElementById("main");
    main.innerHTML = settingsNavHtml(SETTINGS_GROUPS) + settingsGroupHtml("utrustning", `
@@ -2118,7 +2266,7 @@ index bf83410..542f650 100644
      <div class="card" style="margin-bottom:16px">
        <h2>🚗 <span>Dina bilar</span></h2>
        <div id="configuredCars" class="note" aria-live="polite">Laddar…</div>
-@@ -4018,6 +4106,11 @@ function wizardForm() {
+@@ -4018,6 +4107,11 @@ function wizardForm() {
    });
    document.querySelectorAll(".pick").forEach((cb) => { f.picks[cb.dataset.cat] = cb.checked; });
    // Elmätarvalen, generisk styrning och direkt anslutning till växelriktare (samma fel som bilarna)
@@ -2130,7 +2278,7 @@ index bf83410..542f650 100644
    f.selects = {}; ["pm_main", "pm_export", "pm_second", "hp_compressor"].forEach((id) => { const e = document.getElementById(id); if (e) f.selects[id] = e.value; });
    f.generic = {}; document.querySelectorAll(".generic-pick").forEach((cb) => { f.generic[cb.dataset.key] = cb.checked; });
    const v = (id) => { const e = document.getElementById(id); return !e ? undefined : e.type === "checkbox" ? e.checked : e.value; };
-@@ -4067,6 +4160,10 @@ function applyWizardForm(f) {
+@@ -4067,6 +4161,10 @@ function applyWizardForm(f) {
      if (on) on.checked = !!s.on; if (min && s.min) min.value = s.min; if (max && s.max) max.value = s.max;
    });
    document.querySelectorAll(".pick").forEach((cb) => { const v = (f.picks || {})[cb.dataset.cat]; if (v != null) cb.checked = !!v; });
@@ -2141,7 +2289,7 @@ index bf83410..542f650 100644
    Object.entries(f.selects || {}).forEach(([id, val]) => { const e = document.getElementById(id); if (e && [...e.options].some((o) => o.value === val)) e.value = val; });
    document.querySelectorAll(".generic-pick").forEach((cb) => { const v = (f.generic || {})[cb.dataset.key]; if (v != null && cb.checked !== !!v) { cb.checked = !!v; cb.onchange && cb.onchange(); } });
    _pendingFtw = f.ftw || null; applyFtwForm();
-@@ -4182,14 +4279,14 @@ async function runDiscovery(ev, cached) {
+@@ -4182,14 +4280,14 @@ async function runDiscovery(ev, cached) {
      : `<span>Använd</span> <span>effektsensorn</span> ${esc(pm.entities.power_w)}`;
    html += `<div class="card" style="margin-bottom:16px"><h2>⚡ Elmätare / Tibber Pulse</h2>
      <div class="note">Krävs för effektvakten, säkringsskyddet och solladdningen. Bäst är en mätare med ström per fas (t.ex. Tibber Pulse); en smartmätare (HAN/P1) med bara effekt fungerar också.</div>
@@ -2158,7 +2306,7 @@ index bf83410..542f650 100644
    const opt = (sel0) => ps.map((p) => `<option value="${esc(p.entity)}"${p.entity === sel0 ? " selected" : ""}>${esc(p.name)} (${esc(p.entity)}${p.state != null ? ", " + esc(p.state) + " " + esc(p.unit || "") : ""})</option>`).join("");
    if (ps.length) html += `
      <label style="display:flex;flex-direction:column;gap:4px;margin-top:12px"><span class="note">Elmätare för hela huset (valfri effektsensor, + = köper)</span>
-@@ -4197,7 +4294,19 @@ async function runDiscovery(ev, cached) {
+@@ -4197,7 +4295,19 @@ async function runDiscovery(ev, cached) {
      <label style="display:flex;flex-direction:column;gap:4px;margin-top:8px"><span class="note">Säljeffekt (valfri – om mätaren har en egen sensor för export, t.ex. Tibber Pulses "effekt produktion"; då räknas sensorn ovan som köp)</span>
        <select id="pm_export"><option value="">– ingen –</option>${opt("")}</select></label>
      <label style="display:flex;flex-direction:column;gap:4px;margin-top:8px"><span class="note">Mätare för en annan byggnad (valfri, t.ex. ett annex - visas, styr inte säkringsskyddet)</span>
@@ -2179,7 +2327,7 @@ index bf83410..542f650 100644
    html += `</div>`;
  
    html += `<div class="card" style="margin-bottom:16px"><h2>💶 Elpris</h2>
-@@ -4319,6 +4428,12 @@ async function generateConfig(save) {
+@@ -4319,6 +4429,12 @@ async function generateConfig(save) {
    const pmMain = (document.getElementById("pm_main") || {}).value, pmSecond = (document.getElementById("pm_second") || {}).value;
    const pmExport = (document.getElementById("pm_export") || {}).value;
    if (pmMain) sel.power_meter = pmExport ? { driver: "import_export", entities: { import_w: pmMain, export_w: pmExport } } : { driver: "power_w", entities: { power_w: pmMain } };
@@ -2192,7 +2340,7 @@ index bf83410..542f650 100644
    if (pmSecond) sel.power_meter = { ...(sel.power_meter || { driver: "power_w", entities: {} }), secondary_power_w: pmSecond };
    sel.heaters = [];
    document.querySelectorAll(".heat-pick:checked").forEach(cb => {
-@@ -4372,6 +4487,10 @@ function openPage(id, opts) {
+@@ -4372,6 +4488,10 @@ function openPage(id, opts) {
    closeMobileMenu();
    if (id === "oversikt") {
      renderOversikt();
@@ -2203,7 +2351,7 @@ index bf83410..542f650 100644
    } else if (id === "varmepump") {
      renderVarmepump();
    } else if (id === "nyheter") {
-@@ -4414,6 +4533,14 @@ function openPage(id, opts) {
+@@ -4414,6 +4534,14 @@ function openPage(id, opts) {
  async function renderOm() {
    const main = document.getElementById("main");
    const st = await api("api/planner/status").catch(() => ({ active: false }));
@@ -2376,10 +2524,10 @@ index 0000000..bc6f0d7
 +}
 diff --git a/webdashboard/static/byn_heat.js b/webdashboard/static/byn_heat.js
 new file mode 100644
-index 0000000..f2c07a9
+index 0000000..fe8b61b
 --- /dev/null
 +++ b/webdashboard/static/byn_heat.js
-@@ -0,0 +1,119 @@
+@@ -0,0 +1,161 @@
 +// Local F730 settings. Selecting a sensor never calls an HA service.
 +async function mountBynHeat(d) {
 +  const box = document.getElementById("byn-heat");
@@ -2399,9 +2547,22 @@ index 0000000..f2c07a9
 +    if (current && !ids.includes(current)) ids.unshift(current);
 +    return '<option value="">Ingen vald</option>' + ids.map(id=>`<option value="${esc(id)}" ${id===current?"selected":""}>${esc(catalog[id]?.name||"Kontrollera givaren")} · ${esc(id)}</option>`).join("");
 +  }
-+  const rooms = sorted.filter(id=>id.startsWith("sensor.") && catalog[id].fields.includes("indoor_temp"));
-+  for (const id of s.rooms) if (!rooms.includes(id)) rooms.unshift(id);
-+  rooms.sort((a,b)=>Number(s.rooms.includes(b))-Number(s.rooms.includes(a)));
++  function sensorPicker(key, kind, title, search, help, unit) {
++    const saved = s[key];
++    const ids = sorted.filter(id=>id.startsWith("sensor.") && catalog[id].fields.includes(kind));
++    const choices = [...saved, ...ids.filter(id=>!saved.includes(id))];
++    return `<details id="bh-${key}"><summary>${title} · <span data-count></span></summary>
++      <p class="note">${help}</p>
++      ${choices.length ? `<input type="search" placeholder="Sök på rum eller entitets-ID" aria-label="${search}">
++        <div class="bh-list">${choices.map(id=>{
++          const item=catalog[id], value=item?.fields.includes(kind) ? item.value : null;
++          return `<label class="bh-toggle"><input name="${key}" type="checkbox" value="${esc(id)}" ${saved.includes(id)?"checked":""}>
++            <span>${esc(item?.name || "Kontrollera givaren")}<small>${esc(id)}</small></span>
++            <b>${value==null?"Saknas eller för gammalt":esc(String(value).replace(".",","))+" "+unit}</b></label>`;
++        }).join("")}</div><p class="note" data-empty hidden>Inga givare matchar sökningen.</p>`
++        : '<p class="note">Inga kompatibla givare hittades i Home Assistant.</p>'}
++    </details>`;
++  }
 +  const last = d.byn_decision;
 +  const locked = data.live || data.pending;
 +  box.innerHTML = `<h2>Värmeregler</h2>
@@ -2424,22 +2585,27 @@ index 0000000..f2c07a9
 +    <label class="bh-toggle"><input name="enabled" type="checkbox" ${s.enabled?"checked":""}> Använd NIBE:s Tillåt värme vid maxgränsen</label>
 +    <div class="bh-status" id="bh-preview"></div>
 +    <p class="note">BYN styr aldrig gradminuter eller kompressorn direkt. Skuggläge visar bara förslag. Vid avbrott kan spärren ligga kvar. Kontrollera NIBE:s driftläge och att bara en styrning är aktiv.</p>
-+    <details id="bh-rooms" ${s.enabled&&!s.rooms.length?"open":""}><summary>Rumsgivare för medeltemperatur · <span id="bh-count"></span></summary>
-+    <p class="note">Alla valda givare väger lika. Om ett värde saknas eller är äldre än två timmar startar ingen ny spärr.</p>
-+    <input type="search" placeholder="Sök på rum eller entitets-ID" aria-label="Sök rumsgivare">
-+    <div class="bh-list">${rooms.map(id=>`<label class="bh-toggle"><input name="rooms" type="checkbox" value="${esc(id)}" ${s.rooms.includes(id)?"checked":""}>
-+    <span>${esc(catalog[id]?.name || id)}<small>${esc(id)}</small></span><b>${esc(catalog[id]?.value??"–")} °C</b></label>`).join("")}</div></details>
++    ${sensorPicker("rooms","indoor_temp","Rumsgivare för medeltemperatur","Sök rumsgivare",
++      "Alla valda givare väger lika. Om ett värde saknas eller är äldre än två timmar startar ingen ny spärr.","°C")}
 +    <label>Tillåt värme · NIBE 47371<select name="allow">${options("allow",s.allow)}</select></label>
 +    <label>Gradminuter · avläsning<select name="degree_minutes">${options("degree_minutes",e.degree_minutes)}</select></label>
 +    <label>Kompressorfrekvens · Hz<select name="compressor">${options("compressor",e.compressor)}</select></label>
 +    <p class="note">Kurvförskjutning · ${esc(e.curve_offset||"Välj under Entiteter")} <a href="#/entiteter">Ändra</a></p>
++    <h3>Luftfuktighet</h3>
++    <p class="note">Välj vilka rum som ska ingå. Du kan visa luftfuktigheten även när kompenseringen är avstängd.</p>
++    ${sensorPicker("humidity_sensors","humidity","Luftfuktighetsgivare","Sök luftfuktighetsgivare",
++      "Här visas endast givare med mätklass humidity och enhet % i Home Assistant. Välj givare som mäter inomhusluft.","%")}
++    <label class="bh-toggle"><input name="humidity_boost" type="checkbox" ${s.humidity_boost?"checked":""}> Använd fuktkompensering</label>
++    <div class="bh-status" id="bh-humidity" role="status"></div>
++    <p class="note">BYN använder medianen. Vid två givare används medelvärdet. Över 55 % ökar påslaget gradvis till högst +1 °C vid 75 %. Om ett värde saknas eller är äldre än två timmar uteblir påslaget.</p>
 +    <div class="bh-footer"><span role="status"></span><button class="icobtn" type="submit">Spara värmeregler</button></div>
 +    </fieldset></form>`;
 +  const form=box.querySelector("form"), f=name=>form.elements.namedItem(name);
-+  const selected=()=>Array.from(form.querySelectorAll('input[name=rooms]:checked'),i=>i.value);
++  const selected=key=>Array.from(form.querySelectorAll(`input[name="${key}"]:checked`),i=>i.value);
 +  const num=name=>Number(f(name).value);
-+  const status=box.querySelector("[role=status]");
++  const status=box.querySelector(".bh-footer [role=status]");
 +  const update=()=>{
++    status.textContent="";
 +    const mean=f("strategy").value==="mean";
 +    f("normal").disabled=f("delta").disabled=!mean;
 +    box.querySelector("#bh-strategy").textContent=mean ?
@@ -2448,20 +2614,44 @@ index 0000000..f2c07a9
 +    box.querySelector("#bh-preview").textContent=f("enabled").checked ?
 +      `Vid ${num("maximum")} °C sänks kurvan till ${num("offset")}. När gradminuterna är minst 0 och kompressorn står på 0 Hz spärras husvärmen. Vid ${num("restart")} °C återställs kurvan och värme tillåts igen.` :
 +      "EnergyWizards vanliga överhettningsskydd gäller. BYN ändrar inte Tillåt värme.";
-+    box.querySelector("#bh-count").textContent=selected().length+" valda";
++    for (const key of ["rooms","humidity_sensors"]) {
++      const count=selected(key).length;
++      box.querySelector(`#bh-${key} [data-count]`).textContent=count===1?"1 vald":count+" valda";
++    }
++    const values=selected("humidity_sensors").map(id=>catalog[id]?.fields.includes("humidity")?catalog[id].value:null);
++    const preview=box.querySelector("#bh-humidity");
++    if (!values.length) {
++      preview.textContent="Ingen luftfuktighetsgivare vald. Inget temperaturpåslag.";
++    } else if (values.some(v=>!Number.isFinite(v))) {
++      preview.textContent="Mätvärde saknas eller är för gammalt. Inget temperaturpåslag.";
++    } else {
++      values.sort((a,b)=>a-b);
++      const mid=Math.floor(values.length/2);
++      const rh=values.length%2?values[mid]:(values[mid-1]+values[mid])/2;
++      preview.textContent="Luftfuktighet "+fmt(rh,1," %")+" · "+(f("humidity_boost").checked?
++        "Kompensering på":"Kompensering av");
++    }
 +  };
-+  form.querySelector('input[type=search]').oninput=ev=>{
-+    for (const row of form.querySelectorAll(".bh-list label")) row.hidden=!row.textContent.toLowerCase().includes(ev.target.value.trim().toLowerCase());
++  for (const search of form.querySelectorAll('input[type=search]')) search.oninput=()=>{
++    const picker=search.closest("details"), q=search.value.trim().toLowerCase();
++    for (const row of picker.querySelectorAll(".bh-list label")) row.hidden=!row.textContent.toLowerCase().includes(q);
++    picker.querySelector("[data-empty]").hidden=!!picker.querySelector(".bh-list label:not([hidden])");
 +  };
 +  form.oninput=update;
-+  f("enabled").onchange=()=>{if(f("enabled").checked&&!selected().length) box.querySelector("#bh-rooms").open=true;};
++  f("enabled").onchange=()=>{if(f("enabled").checked&&!selected("rooms").length) box.querySelector("#bh-rooms").open=true;};
++  f("humidity_boost").onchange=()=>{if(f("humidity_boost").checked&&!selected("humidity_sensors").length) box.querySelector("#bh-humidity_sensors").open=true;};
 +  update();
 +  form.onsubmit=async ev=>{
 +    ev.preventDefault();
 +    if (locked) return;
 +    if (num("restart")>=num("maximum")) { status.textContent="Återstart ska vara lägre än maxgränsen.";return; }
++    if (f("humidity_boost").checked&&!selected("humidity_sensors").length) {
++      box.querySelector("#bh-humidity_sensors").open=true;
++      status.textContent="Välj en luftfuktighetsgivare eller stäng av fuktkompenseringen.";return;
++    }
 +    const settings={strategy:f("strategy").value, delta:num("delta"), normal:num("normal"), maximum:num("maximum"),
-+      restart:num("restart"), offset:num("offset"), enabled:f("enabled").checked, allow:f("allow").value, rooms:selected()};
++      restart:num("restart"), offset:num("offset"), enabled:f("enabled").checked, allow:f("allow").value, rooms:selected("rooms"),
++      humidity_sensors:selected("humidity_sensors"), humidity_boost:f("humidity_boost").checked};
 +    const submit=form.querySelector("button");
 +    submit.disabled=true;
 +    try {
@@ -2501,10 +2691,10 @@ index 0000000..f2c07a9
 +}
 diff --git a/webdashboard/static/byn_meters.css b/webdashboard/static/byn_meters.css
 new file mode 100644
-index 0000000..dbca50f
+index 0000000..001f13a
 --- /dev/null
 +++ b/webdashboard/static/byn_meters.css
-@@ -0,0 +1,75 @@
+@@ -0,0 +1,76 @@
 +.byn-meter-link { margin:10px 0 12px; text-decoration:none; font-weight:650; }
 +#byn-meters { max-width:860px; margin:0 auto 48px; display:grid; gap:16px; }
 +#byn-meters > *, #byn-meters .bm-label { min-width:0; }
@@ -2570,7 +2760,8 @@ index 0000000..dbca50f
 +#byn-heat .bh-toggle[hidden] {display:none}
 +#byn-heat small {display:block;overflow-wrap:anywhere;opacity:.76}
 +#byn-heat .bh-list {max-height:300px;overflow:auto;overscroll-behavior:contain}
-+#byn-heat .bh-list b {margin-left:auto;white-space:nowrap}
++#byn-heat .bh-list span {min-width:0;overflow-wrap:anywhere}
++#byn-heat .bh-list b {margin-left:auto;flex-shrink:0;max-width:40%;text-align:right}
 +#byn-heat summary {cursor:pointer;font-weight:650;margin:14px 0}
 +#byn-heat .bh-footer {display:flex;align-items:center;flex-wrap:wrap;gap:10px}
 +#byn-heat .icobtn {font-weight:650;width:auto;background:var(--acc,#10b981);color:#082019;padding:12px 16px;margin-left:auto}

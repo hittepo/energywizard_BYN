@@ -678,6 +678,102 @@ def test_scope_and_opt_in_for_nibe(heat, tmp_path, monkeypatch):
         assert sent.call_count==2
 
 
+def humidity_row(entity, value, device_class="humidity", unit="%"):
+    from datetime import datetime, timezone
+    return {"entity_id":entity, "state":str(value), "last_updated":datetime.now(timezone.utc).isoformat(),
+            "attributes":{"device_class":device_class,"unit_of_measurement":unit,
+                          "friendly_name":"Rummets fuktgivare"}}
+
+
+def test_humidity_editor_ignores_legacy_choice_and_preserves_profile(meter_page, heat, options):
+    import byn_meters
+    client,cfg,marker=meter_page
+    bh,s,_,_,_=heat
+    mapped_profile(cfg)
+    original=yaml.safe_load(cfg.read_bytes())
+    old={k:v for k,v in s.items() if not k.startswith("humidity_")}
+    old.update(rooms=["sensor.my_room"],strategy="mean",delta=23)
+    original["heat_pump"]["byn"]=old
+    original["heat_pump"]["entities"]["degree_minutes"]="sensor.my_demand"
+    cfg.write_text(yaml.safe_dump(original))
+    a,b="sensor.fuktgivare_humidity","sensor.unrelated_name"
+    battery="sensor.fuktgivare_battery"
+    invalid=[battery,"sensor.fuktgivare_procent","sensor.bad_unit","sensor.byn_humidity",
+             "sensor.smartbox_hum","sensor.energywizard_hum","number.humidity"]
+    rows=byn_meters.requests.get.return_value.json.return_value
+    rows.extend([humidity_row(a,24),humidity_row(b,30),humidity_row(battery,100,"battery"),
+                 humidity_row(invalid[1],100,None),humidity_row(invalid[2],33,unit="W"),
+                 *(humidity_row(x,100) for x in invalid[3:])])
+    with patch.object(homeassistant,"sensor_config",return_value={
+            "indoor":[{"entity":"sensor.my_room","humidity":battery}]}):
+        legacy=client.get("/api/sensors").json()
+        assert not legacy["humidities"] and "humidity" not in legacy["selected"]["indoor"][0]
+    api="/api/byn/heat"
+    view=client.get(api).json()
+    assert view["settings"]==dict(old,humidity_sensors=[],humidity_boost=False)
+    assert view["humidity"] is None
+    assert {k for k,v in view["catalog"].items() if "humidity" in v["fields"]}=={a,b}
+    body=dict(revision=view["revision"],settings=dict(view["settings"],humidity_sensors=[a,b]),
+              compressor="sensor.my_frequency",degree_minutes="sensor.my_demand")
+    before=cfg.read_bytes()
+    for bad in ([i] for i in [*invalid,"sensor.my_room","sensor.missing",None,{}]):
+        assert client.post(api,json=dict(body,settings=dict(body["settings"],humidity_sensors=bad))).status_code==400
+    for change in (dict(humidity_sensors=[a,a]),dict(humidity_sensors=a),dict(humidity_boost="on"),
+                   dict(humidity_sensors=[],humidity_boost=True)):
+        assert client.post(api,json=dict(body,settings=dict(body["settings"],**change))).status_code==400
+    assert cfg.read_bytes()==before
+    assert client.post(api,json=body).status_code==200
+    assert configure(options,cfg,marker)==options["price_sensor"]
+    assert client.get(api).json()["humidity"]==27
+    after=yaml.safe_load(cfg.read_bytes())
+    assert after["heat_pump"].pop("byn")==body["settings"]
+    original["heat_pump"].pop("byn")
+    assert after==original
+    body["revision"]=client.get(api).json()["revision"]
+    body["settings"]["humidity_boost"]=True
+    assert client.post(api,json=body).status_code==200
+    assert client.get(api).json()["settings"]["humidity_boost"]
+    next(r for r in rows if r["entity_id"]==a)["attributes"]["device_class"]="battery"
+    assert client.get(api).json()["humidity"] is None
+
+
+def test_humidity_median_and_freshness(heat):
+    import time
+    bh,s,_,states,_=heat
+    a,b,c="sensor.rh_a","sensor.rh_b","sensor.rh_c"
+    for k,v in ((a,26),(b,34),(c,100)):
+        states[k]=humidity_row(k,v)
+    now=time.time()
+    def rh(*ids):
+        return bh.humidity(dict(s,humidity_sensors=list(ids)),states,now)
+    assert rh() is None and rh(a)==26 and rh(a,b)==30 and rh(a,b,c)==34
+    assert rh("sensor.missing",a) is None
+    assert bh.humidity(dict(s,humidity_sensors=[a]),states,now+7201) is None
+    for bad in ("unknown","unavailable","nan","inf",-1,101,True):
+        states[b]["state"]=bad
+        assert rh(a,b,c) is None
+    states[b]=humidity_row(b,100,"battery")
+    assert rh(b) is None
+    assert bh.average(s,states,now)==24
+
+
+@pytest.mark.parametrize("enabled,rh,cap,goal",[
+    (False,100,24,20),(True,None,24,20),(True,55,24,20),(True,65,24,20.5),
+    (True,75,24,21),(True,100,24,21),(True,80,20.5,20.5),(True,80,20,20)])
+def test_humidity_opt_in_and_actual_boost(enabled,rh,cap,goal,monkeypatch):
+    import byn_prices as bp
+    from gpm import GlobalPriorityManager
+    monkeypatch.setattr(GlobalPriorityManager,"_restore_compressor_lock",lambda self:None)
+    d=GlobalPriorityManager().evaluate({"car_ids":[],"temp_cheap":23,"temp_expensive":20,
+        "current_price":1.3,"indoor_temp":19.8,"outdoor_avg_5d":3,"indoor_max":cap,"indoor_min":18,
+        "byn_info":{"strategy":"mean","normal":21.5,"price":1.3,"level":"dear"},
+        "indoor_humidity":rh,"byn_humidity_boost":enabled})
+    assert d["pump_target_temp"]==goal
+    assert any("💧 Fukt:" in msg for msg in d["log"])==(goal>20)
+    if goal>20:
+        assert f"{goal-20:.1f} °C" in bp.reason(d,20,goal)
+
+
 def test_heat_editor_validates_and_preserves(meter_page, heat):
     client,cfg,_=meter_page
     bh,s,house,states,t=heat

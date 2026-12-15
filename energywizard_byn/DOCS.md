@@ -2,7 +2,17 @@
 
 Öppna **EnergyWizard BYN** i Home Assistant. Originalets app heter **EnergyWizard**. De har skilda datamappar och behöver inte dela inställningar eller historik. BYN startar alltid i skuggläge. Då kan du jämföra med befintlig styrning utan att BYN ändrar pumpen.
 
-## Värmeregler och Kurvlabb i 1.5.0
+## Luftfuktighet i BYN 1.6.0
+
+Öppna **Värmepump → Värmeregler → Luftfuktighet** i skuggläge. Fäll ut **Luftfuktighetsgivare**, sök på rum eller entitets-ID, markera en eller flera givare och välj **Spara värmeregler**. Du väljer fuktgivarna separat från temperaturgivarna. BYN visar bara sensorer som Home Assistant klassar som `humidity` med enheten `%`. Kontrollera att de mäter inomhusluft.
+
+Vid uppgradering lämnas listan tom och **Använd fuktkompensering** är avstängd. BYN ignorerar äldre automatiska kopplingar som kunde läsa batterinivåer. Befintliga prisval, temperaturgivare och elmätare behålls.
+
+BYN visar medianen av dina val även med kompenseringen avstängd. Vid två givare används medelvärdet. Utan val, eller om någon vald givare saknar giltigt värde från de senaste två timmarna, blir BYN Luftfuktighet otillgänglig och inget påslag beräknas. Det påverkar inte temperaturspärren.
+
+Om du aktiverar kompenseringen ökar påslaget från 0 °C vid 55 % till högst +1 °C vid 75 % och däröver. Påslaget begränsas av maxgränsen. Skuggläge skickar inga kommandon.
+
+## Värmeregler och Kurvlabb
 
 Öppna **Värmepump → Värmeregler** i skuggläge. Vid uppgradering fortsätter EnergyWizards tidigare regler tills du sparar. Kontrollera alla fält vid första sparningen.
 
