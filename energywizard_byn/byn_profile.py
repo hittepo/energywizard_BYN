@@ -44,6 +44,14 @@ def configure(options, house_file, previous_file):
     previous = json.loads(previous_file.read_text()) if previous_file.exists() else {}
     new = {"pump_meter": ids, "loads": extras}
     changed = False
+    # Upgrade only BYN's own F730 profile, leaving explicit mappings alone.
+    hp = house.get("heat_pump") or {}
+    entities = hp.get("entities") or {}
+    if (house.get("house_id") == "byn-f730" and hp.get("driver") == "ha_entities"
+            and entities.get("indoor_temp") == "sensor.bt50_room_temp_s1_40033"
+            and "curve_offset" not in entities and not entities.get("room_target")):
+        entities["curve_offset"] = "number.heat_offset_s1_47011"
+        changed = True
     for key, value in new.items():
         if initial or previous.get(key) != value:
             house[key] = value

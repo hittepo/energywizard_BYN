@@ -8,7 +8,8 @@ NORDPOOL_HA_ENTITY="$(python /byn/byn_profile.py)"
 export NORDPOOL_HA_ENTITY
 # Ingress provides identity. No external ports, login credentials or shared sessions.
 DASHBOARD_PASSWORD="$(python -c 'import secrets; print(secrets.token_hex(32))')"
-export DASHBOARD_PASSWORD
+BYN_SESSION="$(python -c 'import secrets; print(secrets.token_hex(32))')"
+export DASHBOARD_PASSWORD BYN_SESSION
 export POSTGRES_PASSWORD=smartbox
 pgbin=(/usr/lib/postgresql/*/bin)
 pg() { local cmd="$1"; shift; env -u SUPERVISOR_TOKEN -u DASHBOARD_PASSWORD runuser -u postgres -- "${pgbin[0]}/$cmd" "$@"; }

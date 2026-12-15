@@ -1,6 +1,17 @@
 # EnergyWizard BYN för NIBE F730
 
-Öppna **EnergyWizard BYN** i Home Assistant. Originalets app heter **EnergyWizard**. De har skilda datamappar och behöver inte dela inställningar eller historik. Du kan köra BYN bredvid den befintliga installationen för att jämföra. BYN är låst i skuggläge. Pumpens inställningar och befintliga styrning lämnas orörda. Knappar för styrning i standardgränssnittet skickar inga pumpkommandon.
+Öppna **EnergyWizard BYN** i Home Assistant. Originalets app heter **EnergyWizard**. De har skilda datamappar och behöver inte dela inställningar eller historik. BYN startar alltid i skuggläge. Då kan du jämföra med befintlig styrning utan att BYN ändrar pumpen.
+
+## Växla mellan skuggläge och styrning
+
+I översikten syns planens motivering, uppmätt eleffekt och det senaste loggade förslaget till kurvförskjutning. Under **Inställningar → Styrning → Skuggläge** ser du tidigare förslag. Tidsstämpeln gäller när förslaget loggades. Samma börvärde behöver inte loggas varje minut.
+
+BYN använder EnergyWizards lokala planerare och befintliga drivrutin för Home Assistant. Både skuggläge och aktiv styrning använder samma omräkning av planens måltemperatur. Standardinställningen är två steg per grad kring 20,5 °C, grundförskjutning 0 och gränser −5 till +5. Exempelvis ger 20 °C förslaget −1 och 22 °C ger +3. Det är ett förslag till förskjutning av värmekurvan, ingen garanti för en viss inomhustemperatur. Inga extra prisregler, tidsgränser eller temperaturvillkor från Node-RED används i BYN.
+
+1. Låt skuggläget vara på för att observera. BYN läser mätvärden och loggar förslag utan att styra pumpen.
+2. När du själv vill växla ansvarar du för att bara ett system styr. BYN kontrollerar eller ändrar inte Node-RED:s reglage. Om Node-RED levererar priser kan flödet fortsätta i sitt eget skuggläge.
+3. Välj **Stäng av skuggläge** i översikten eller använd reglaget under **Inställningar → Styrning**. Bekräfta med **Aktivera F730-styrning**. BYN får bara ändra `number.heat_offset_s1_47011`. Andra enheter, varmvatten och elpatron får inga styrkommandon från BYN.
+4. Välj **Slå på skuggläge** för att stoppa nya kommandon. Vid omstart av appen aktiveras skuggläget igen. Pumpen behåller den senast inställda förskjutningen.
 
 ## Installera
 

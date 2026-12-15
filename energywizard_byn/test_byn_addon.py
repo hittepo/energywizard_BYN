@@ -59,7 +59,10 @@ def test_f730_profile(tmp_path, options, monkeypatch):
     assert reading["compressor_running"] is True
     assert reading["compressor_frequency_hz"] == 31
     assert reading["forward_temp"] == 35
-    assert driver.set_room_temp(21) is False
+    monkeypatch.setenv("EW_BYN_ADDON", "1")
+    with patch.object(shadow, "record") as log:
+        assert driver.set_room_temp(21)
+        log.assert_called_once_with("Värmepump (HA, kurva)", "number.heat_offset_s1_47011=1")
     ids = energy_balance.pump_meter_ids(data)
     assert energy_balance.pump_reading(reading, None, ids, states) == (820, "elmätare")
     states.pop("sensor.varmepump_effekt")
@@ -144,3 +147,118 @@ def test_dashboard(monkeypatch):
     assert client.get("/api/planner/status").json()["local_only"]
     assert client.post("/api/planner/register", json={}).status_code == 403
     assert client.post("/api/shadow", json={"active": False}).status_code == 403
+
+    assert client.post("/api/shadow", json={"active": "false", "confirm_f730": True}).status_code == 403
+    import byn_control as bc
+    with patch.object(bc, "set_shadow") as switch:
+        assert client.post("/api/shadow", json={"active": False, "confirm_f730": True}).status_code == 200
+        switch.assert_called_once_with(False)
+        assert client.post("/api/shadow", json={"active": True}).status_code == 200
+        switch.assert_called_with(True)
+        switch.side_effect = bc.Blocked("F730")
+        assert client.post("/api/shadow", json={"active": False, "confirm_f730": True}).status_code == 409
+
+
+@pytest.fixture
+def pump(tmp_path, options, monkeypatch):
+    import byn_control as bc
+    cfg = tmp_path / "house.yaml"
+    configure(options, cfg, tmp_path / "meter.json")
+    monkeypatch.setenv("EW_BYN_ADDON", "1")
+    monkeypatch.setenv("HOUSE_CONFIG_PATH", str(cfg))
+    monkeypatch.setenv("BYN_SESSION", "test1")
+    monkeypatch.setattr(bc, "FILE", tmp_path / "control.json")
+    monkeypatch.setattr(homeassistant, "_BASE", "http://supervisor/core/api")
+    data = house_config.load_house_config(cfg)
+    driver = house_config.build_heat_pump_driver(data)
+    with patch.object(shadow, "record") as log, patch("requests.Session.send") as send:
+        yield bc, data, driver, log, send
+
+
+@pytest.mark.parametrize("chosen,offset", [(17,-5),(20,-1),(20.5,0),(21,1),(21.5,2),(22,3),(25,5)])
+def test_original_driver_identical_in_shadow_and_live(pump, chosen, offset):
+    import requests
+    bc, data, driver, log, send = pump
+    assert bc.set_room_temp(driver, chosen, data, bc.status())
+    send.assert_not_called()
+    log.assert_called_once_with("Värmepump (HA, kurva)", f"{bc.OFFSET}={offset}")
+    bc.set_shadow(False)
+    send.assert_not_called()
+    def submit(request, **kwargs):
+        response = requests.Response()
+        response.status_code = 200
+        if request.method == "GET":
+            assert request.url.endswith("/states/" + bc.OFFSET)
+            response._content = b'{"state":"-9"}'
+        else:
+            assert bc.permits(request)
+            assert json.loads(request.body) == {"entity_id": bc.OFFSET, "value": str(offset)}
+            response._content = b"[]"
+        return response
+    send.side_effect = submit
+    assert bc.set_room_temp(driver, chosen, data, bc.status())
+    assert send.call_count == 2
+    assert not bc.permits(send.call_args.args[0])
+    assert shadow.active()
+    bc.set_shadow(True)
+    assert bc.set_room_temp(driver, chosen, data, bc.status())
+    assert send.call_count == 2
+    assert log.call_count == 2
+
+
+def test_switch_invalidates_old_plan_and_restart_resets(pump, monkeypatch):
+    bc, data, driver, log, send = pump
+    bc.set_shadow(False)
+    before = bc.status()
+    bc.set_shadow(True)
+    assert not bc.set_room_temp(driver, 22, data, before)
+    bc.set_shadow(False)
+    assert not bc.set_room_temp(driver, 22, data, before)
+    monkeypatch.setenv("BYN_SESSION", "test2")
+    assert not bc.status()["live"]
+    send.assert_not_called()
+
+
+def test_only_f730_permitted_even_inside_driver(pump):
+    import requests
+    bc, data, driver, log, send = pump
+    bc.set_shadow(False)
+    def attempt(_):
+        def command(entity=bc.OFFSET, value="3", url=bc.COMMAND):
+            return requests.Request("POST", url, json={"entity_id": entity, "value": value}).prepare()
+        assert bc.permits(command())
+        assert not bc.permits(command(entity="number.heat_curve_s1_47007"))
+        assert not bc.permits(command(value="nan"))
+        assert not bc.permits(command(url=bc.COMMAND + "/other"))
+        bc.set_shadow(True)
+        assert not bc.permits(command())
+        return False
+    with patch.object(driver, "set_room_temp", side_effect=attempt):
+        assert not bc.set_room_temp(driver, 22, data, bc.status())
+    assert shadow.active()
+    send.assert_not_called()
+
+
+def test_existing_profile_upgrade_preserves_user_choices(tmp_path, options, monkeypatch):
+    import byn_control as bc
+    cfg, marker = tmp_path / "house.yaml", tmp_path / "inputs.json"
+    configure(options, cfg, marker)
+    data = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    data["heat_pump"]["entities"].pop("curve_offset")
+    data["pump_meter"] = ["sensor.my_meter"]
+    cfg.write_text(yaml.safe_dump(data))
+    configure(options, cfg, marker)
+    upgraded = yaml.safe_load(cfg.read_text(encoding="utf-8"))
+    assert upgraded["heat_pump"]["entities"]["curve_offset"] == bc.OFFSET
+    assert upgraded["pump_meter"] == ["sensor.my_meter"]
+    data["heat_pump"]["entities"]["room_target"] = "number.other_target"
+    cfg.write_text(yaml.safe_dump(data))
+    configure(options, cfg, marker)
+    assert yaml.safe_load(cfg.read_text(encoding="utf-8")) == data
+    monkeypatch.setenv("EW_BYN_ADDON", "1")
+    monkeypatch.setenv("HOUSE_CONFIG_PATH", str(cfg))
+    monkeypatch.setenv("BYN_SESSION", "test1")
+    monkeypatch.setattr(bc, "FILE", tmp_path / "control.json")
+    with pytest.raises(bc.Blocked):
+        bc.set_shadow(False)
+    assert not bc.status()["live"]

@@ -59,7 +59,11 @@ def launch(service):
 
     def send_local(session, request, **kwargs):
         if not allowed_http(request.method, request.url):
-            raise requests.ConnectionError("Tjänsten är avstängd i BYN:s lokala skuggläge")
+            if service != "smartbox":
+                raise requests.ConnectionError("Tjänsten är avstängd i BYN")
+            import byn_control
+            if not byn_control.permits(request):
+                raise requests.ConnectionError("BYN tillåter bara bekräftad F730-styrning")
         return send(session, request, **kwargs)
 
     requests.Session.send = send_local
