@@ -9,13 +9,15 @@ import yaml
 def sensor(value):
     if (not isinstance(value, str) or not re.fullmatch(r"sensor\.[a-z0-9_]+", value)
             or value.startswith(("sensor.byn_", "sensor.smartbox_", "sensor.energywizard_"))):
-        raise ValueError("Ange en fristående sensor, exempelvis sensor.varmepump_effekt")
+        raise ValueError("Ange en fristående sensor, exempelvis sensor.min_matare")
     return value
 
 
 def configure(options, house_file, previous_file):
-    ids = list(dict.fromkeys(sensor(x.strip()) for x in options["pump_meter"].split(",")))
-    price = sensor(options["price_sensor"].strip())
+    ids = list(dict.fromkeys(sensor(x.strip()) for x in (options.get("pump_meter") or "").split(",") if x.strip()))
+    price = (options.get("price_sensor") or "").strip()
+    if price:
+        sensor(price)
     used, names, extras = set(ids), set(), []
     for item in options.get("extra_meters", []):
         entity = sensor(item["entity"].strip())
@@ -30,30 +32,21 @@ def configure(options, house_file, previous_file):
         "house_id": "byn-f730",
         "heat_pump": {
             "enabled": True, "driver": "ha_entities",
-            "entities": {
-                "indoor_temp": "sensor.bt50_room_temp_s1_40033",
-                "outdoor_temp": "sensor.bt1_outdoor_temperature_40004",
-                "forward_temp": "sensor.bt2_supply_temp_s1_40008",
-                "return_temp": "sensor.eb100_ep14_bt3_return_temp_40012",
-                "water_temp": "sensor.bt6_hw_load_40014",
-                "compressor": "sensor.compressor_frequency_actual_43136",
-            },
+            "entities": {},
         },
     }
     # The dashboard can edit either list. Only a changed app option takes it back.
     previous = json.loads(previous_file.read_text()) if previous_file.exists() else {}
     new = {"pump_meter": ids, "loads": extras}
     changed = False
-    # Upgrade only BYN's own F730 profile, leaving explicit mappings alone.
-    hp = house.get("heat_pump") or {}
-    entities = hp.get("entities") or {}
-    if (house.get("house_id") == "byn-f730" and hp.get("driver") == "ha_entities"
-            and entities.get("indoor_temp") == "sensor.bt50_room_temp_s1_40033"
-            and "curve_offset" not in entities and not entities.get("room_target")):
-        entities["curve_offset"] = "number.heat_offset_s1_47011"
-        changed = True
+    # Missing legacy options on upgrade must never clear the dashboard choices.
+    if not initial:
+        if not ids:
+            new["pump_meter"] = previous.get("pump_meter", [])
+        if "extra_meters" not in options:
+            new["loads"] = previous.get("loads", [])
     for key, value in new.items():
-        if initial or previous.get(key) != value:
+        if initial or (key in previous and previous[key] != value):
             house[key] = value
             changed = True
     if changed:
@@ -69,6 +62,7 @@ def configure(options, house_file, previous_file):
         temp = house_file.with_suffix(".tmp")
         temp.write_text(yaml.safe_dump(house, allow_unicode=True, sort_keys=False), encoding="utf-8")
         temp.replace(house_file)
+    if changed or previous != new:
         previous_file.write_text(json.dumps(new), encoding="utf-8")
     return price
 

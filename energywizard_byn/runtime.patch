@@ -1,22 +1,24 @@
 diff --git a/smartbox/byn_control.py b/smartbox/byn_control.py
 new file mode 100644
-index 0000000..e385f5d
+index 0000000..33f0a40
 --- /dev/null
 +++ b/smartbox/byn_control.py
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,147 @@
 +"""Scope an explicit BYN opt-in to EnergyWizard's original F730 driver call.
 +
 +No temperature, price or scheduling logic belongs here. The original driver
 +calculates the same offset for its shadow journal and the real HA command.
 +"""
 +from contextvars import ContextVar
++import hashlib
 +import json
++import math
++import re
 +import os
 +from pathlib import Path
 +import secrets
 +import threading
 +
-+OFFSET = "number.heat_offset_s1_47011"
 +COMMAND = "http://supervisor/core/api/services/number/set_value"
 +FILE = Path("/run/byn-control.json")
 +_scope = ContextVar("byn_f730", default=None)
@@ -27,6 +29,45 @@ index 0000000..e385f5d
 +    pass
 +
 +
++def is_offset(row):
++    """Recognize the F730 control, even if its HA object ID has been renamed."""
++    entity = row.get("entity_id") or ""
++    if not re.fullmatch(r"number\.[a-z0-9_]+", entity):
++        return False
++    attrs = row.get("attributes") or {}
++    text = f"{entity} {attrs.get('friendly_name', '')}".casefold().replace("_", " ")
++    if not re.search(r"\b47011\b|\bheat(?:ing)? (?:curve )?offset\b|(?:kurv|v[äa]rme)f[öo]rskjutning"
++                     r"|f[öo]rskjutning.{0,12}v[äa]rmekurva|\bcurve offset\b", text):
++        return False
++    try:
++        return (float(attrs.get("min", -5)) <= -5 and float(attrs.get("max", 5)) >= 5
++                and float(attrs.get("step", 1)) == 1)
++    except (TypeError, ValueError):
++        return False
++
++
++def offset_entity(house):
++    hp = house.get("heat_pump") or {}
++    entities = hp.get("entities") or {}
++    target = entities.get("curve_offset")
++    if (hp.get("enabled") is True and hp.get("driver") == "ha_entities"
++            and not entities.get("room_target") and isinstance(target, str)
++            and re.fullmatch(r"number\.[a-z0-9_]+", target)):
++        return target
++    return None
++
++
++def _binding(house):
++    hp = house.get("heat_pump") or {}
++    return hashlib.sha256(json.dumps(hp, sort_keys=True).encode()).hexdigest()
++
++
++def configured():
++    import house_config
++    path = os.getenv("HOUSE_CONFIG_PATH")
++    return house_config.load_house_config(path) if path else {}
++
++
 +def status():
 +    session = os.getenv("BYN_SESSION")
 +    if os.getenv("EW_BYN_ADDON") == "1" and session:
@@ -35,28 +76,44 @@ index 0000000..e385f5d
 +            if (isinstance(data, dict) and data.get("session") == session
 +                    and type(data.get("live")) is bool and isinstance(data.get("revision"), str)
 +                    and data["revision"]):
-+                return {"live": data["live"], "revision": data["revision"]}
-+        except (OSError, ValueError):
++                if not data["live"]:
++                    return {"live": False, "revision": data["revision"]}
++                house = configured()
++                target = offset_entity(house)
++                if target and target == data.get("entity") and data.get("binding") == _binding(house):
++                    return {"live": True, "revision": data["revision"], "entity": target, "binding": data["binding"]}
++        except Exception:  # an unreadable or incomplete configuration is always shadow
 +            pass
 +    return {"live": False, "revision": None}
 +
 +
-+def _f730(house):
-+    hp = house.get("heat_pump") or {}
-+    entities = hp.get("entities") or {}
-+    return (hp.get("enabled") is True and hp.get("driver") == "ha_entities"
-+            and entities.get("curve_offset") == OFFSET and not entities.get("room_target"))
++def _check_target(house, confirmed):
++    import requests
++    import homeassistant as ha
++    target = offset_entity(house)
++    if not target or target != confirmed:
++        raise Blocked("Välj kurvförskjutning under Entiteter och bekräfta rätt entitet.")
++    if not house["heat_pump"]["entities"].get("indoor_temp"):
++        raise Blocked("Välj inomhustemperatur under Entiteter innan du startar styrningen.")
++    r = requests.get(f"{ha._BASE}/states/{target}", headers=ha._HEADERS, timeout=10, verify=ha._VERIFY)
++    r.raise_for_status()
++    row = r.json()
++    try:
++        if row.get("entity_id") == target and is_offset(row) and math.isfinite(float(row.get("state"))):
++            return target
++    except (TypeError, ValueError):
++        pass
++    raise Blocked("Home Assistant kan inte bekräfta F730:s kurvförskjutning. Kontrollera valet under Entiteter.")
 +
 +
-+def set_shadow(active):
++def set_shadow(active, confirmed=None):
 +    if type(active) is not bool or os.getenv("EW_BYN_ADDON") != "1" or not os.getenv("BYN_SESSION"):
 +        raise Blocked("Styrning är bara tillgänglig i BYN.")
-+    if not active:
-+        import house_config
-+        if not _f730(house_config.load_house_config(os.environ["HOUSE_CONFIG_PATH"])):
-+            raise Blocked("Kontrollera att F730-profilen använder " + OFFSET + " för kurvförskjutning.")
 +    with _mutex:
 +        state = dict(session=os.environ["BYN_SESSION"], live=not active, revision=secrets.token_hex(16))
++        if not active:
++            house = configured()
++            state.update(entity=_check_target(house, confirmed), binding=_binding(house))
 +        temp = FILE.with_suffix(".tmp")
 +        temp.write_text(json.dumps(state), encoding="utf-8")
 +        temp.replace(FILE)
@@ -69,7 +126,7 @@ index 0000000..e385f5d
 +def set_room_temp(driver, chosen, house, mode):
 +    if not mode["live"]:
 +        return driver.set_room_temp(chosen)
-+    if not _f730(house) or not mode["revision"] or status() != mode:
++    if not mode.get("revision") or mode.get("binding") != _binding(house) or status() != mode:
 +        return False
 +    token = _scope.set(mode["revision"])
 +    try:
@@ -84,16 +141,16 @@ index 0000000..e385f5d
 +        return False
 +    try:
 +        body = json.loads(request.body)
-+        if not isinstance(body, dict) or set(body) != {"entity_id", "value"} or body["entity_id"] != OFFSET:
++        if not isinstance(body, dict) or set(body) != {"entity_id", "value"}:
 +            return False
 +        # homeassistant.set_number serializes the original driver's integer as a string.
 +        value = body["value"]
-+        if not isinstance(value, str) or str(int(value)) != value:
++        if not isinstance(value, str) or str(int(value)) != value or not -5 <= int(value) <= 5:
 +            return False
 +    except (ValueError, TypeError):
 +        return False
 +    state = status()
-+    return state["live"] and state["revision"] == _scope.get()
++    return state["live"] and state["revision"] == _scope.get() and state["entity"] == body["entity_id"]
 diff --git a/smartbox/drivers/heatpump_ha_entities.py b/smartbox/drivers/heatpump_ha_entities.py
 index ab0da53..6e5d6c6 100644
 --- a/smartbox/drivers/heatpump_ha_entities.py
@@ -360,7 +417,7 @@ index d6b5df4..19e4ae7 100644
                      "sensor.smartbox_luftfuktighet": (_r1(ha_temps.get("indoor_humidity")), {"friendly_name": "Smartbox Luftfuktighet", "unit_of_measurement": "%", "device_class": "humidity", "state_class": "measurement"}),
                      "sensor.smartbox_elpris": (_r1(current_price, 3), {"friendly_name": "Smartbox Elpris", "unit_of_measurement": f"{nordpool.cost_settings()['symbol']}/kWh", "icon": "mdi:cash", "nasta_pris": _r1(next_price, 3)}),
 diff --git a/smartbox/nordpool.py b/smartbox/nordpool.py
-index 2d21cf1..3e04371 100644
+index 2d21cf1..abdb3f3 100644
 --- a/smartbox/nordpool.py
 +++ b/smartbox/nordpool.py
 @@ -511,6 +511,15 @@ def parse_price_attributes(attrs: dict, unit: str = "") -> list:
@@ -388,7 +445,19 @@ index 2d21cf1..3e04371 100644
      if "raw_today" in a and any("hour" in (x or {}) for x in a.get("raw_today") or []):
          return "Energi Data Service"
      if "raw_today" in a:
-@@ -688,13 +699,15 @@ def fetch_ha_nordpool_and_save(date_obj, refresh_all=False):
+@@ -632,7 +643,10 @@ def auto_price_entity(c=None):
+ 
+ 
+ def _price_entities():
+-    e = explicit_price_entity() or auto_price_entity()[0] or NORDPOOL_HA_ENTITY
++    e = explicit_price_entity()
++    if not e and os.getenv("EW_BYN_ADDON") == "1":
++        return []
++    e = e or auto_price_entity()[0] or NORDPOOL_HA_ENTITY
+     out = [e]
+     if e.endswith("_current_day_rates"):              # Octopus: morgondagen ligger i en egen entitet
+         out.append(e[: -len("_current_day_rates")] + "_next_day_rates")
+@@ -688,13 +702,15 @@ def fetch_ha_nordpool_and_save(date_obj, refresh_all=False):
              if state is None:
                  continue
              attrs = state.get("attributes") or {}
@@ -405,7 +474,7 @@ index 2d21cf1..3e04371 100644
              dynamic = dynamic or refreshing
              rows = parse_price_attributes(attrs, attrs.get("unit_of_measurement", ""))
              for start, end, value in rows:
-@@ -769,6 +782,8 @@ def _fetch_and_save(date_obj):
+@@ -769,6 +785,8 @@ def _fetch_and_save(date_obj):
      """Hämtar och sparar ett dygns priser enligt konfigurerad PRICE_SOURCE, med automatisk
      fallback till elprisetjustnu.se samma cykel om den primära källan misslyckas - pris-
      optimeringen får aldrig stå helt utan källa bara för att HA-integrationen är otillgänglig."""
@@ -514,7 +583,7 @@ index 8779065..dfba0b0 100644
      import sys
      import threading
 diff --git a/webdashboard/app.py b/webdashboard/app.py
-index 2237d9c..e67c9c4 100644
+index 2237d9c..9b9ab89 100644
 --- a/webdashboard/app.py
 +++ b/webdashboard/app.py
 @@ -197,7 +197,8 @@ app = FastAPI(title="EnergyWizard Webdashboard")
@@ -569,7 +638,7 @@ index 2237d9c..e67c9c4 100644
  
  
  def _devices_chosen() -> bool:
-@@ -869,7 +884,12 @@ async def shadow_get():
+@@ -869,7 +884,13 @@ async def shadow_get():
          scopes = shadow.scoped_controls(house_config.load_house_config(HOUSE_CONFIG_FILE))
      except Exception:
          scopes = None
@@ -577,13 +646,14 @@ index 2237d9c..e67c9c4 100644
 +    mode = {"active": shadow.active(), "forced_by_env": os.environ.get("SHADOW_MODE", "").lower() in ("1", "true", "ja", "yes")}
 +    if os.getenv("EW_BYN_ADDON") == "1":
 +        state = byn_control.status()
-+        mode = {"active": not state["live"], "forced_by_env": False, "byn": True}
++        mode = {"active": not state["live"], "forced_by_env": False, "byn": True,
++                "offset_entity": byn_control.offset_entity(byn_control.configured())}
 +        scopes = []
 +    return {"ok": True, **mode,
              "scoped_controls": scopes,
              "actions": [{"ts": str(r[0])[:16], "what": r[1], "detail": r[2]} for r in rows]}
  
-@@ -879,6 +899,18 @@ async def shadow_set(request: Request):
+@@ -879,6 +900,18 @@ async def shadow_set(request: Request):
      role, _ = AUTH.session(request)
      if role != "owner":
          return JSONResponse({"error": "Bara ägaren kan slå på eller av skuggläget"}, status_code=403)
@@ -593,7 +663,7 @@ index 2237d9c..e67c9c4 100644
 +        if type(active) is not bool or (not active and payload.get("confirm_f730") is not True):
 +            return JSONResponse({"error": "Bekräfta först att BYN får styra din F730."}, status_code=403)
 +        try:
-+            await asyncio.to_thread(byn_control.set_shadow, active)
++            await asyncio.to_thread(byn_control.set_shadow, active, payload.get("offset_entity"))
 +        except byn_control.Blocked as exc:
 +            return JSONResponse({"error": str(exc)}, status_code=409)
 +        except Exception:
@@ -602,7 +672,7 @@ index 2237d9c..e67c9c4 100644
      was_active = bool(ew_settings.get("shadow_mode", False))
      new_active = bool((await request.json()).get("active"))
      ew_settings.update(shadow_mode=new_active or None)
-@@ -897,6 +929,8 @@ _CLOUD_PLANNER_URL = os.environ.get("EW_PLANNER_URL", "").strip().rstrip("/") or
+@@ -897,6 +930,8 @@ _CLOUD_PLANNER_URL = os.environ.get("EW_PLANNER_URL", "").strip().rstrip("/") or
  
  
  def _planner_cloud_status() -> dict:
@@ -611,17 +681,81 @@ index 2237d9c..e67c9c4 100644
      try:
          env_remote = os.environ.get("EW_PLANNER_MODE", "").strip().lower() == "remote"
          saved_tok = bool(ew_settings.get("planner_token"))
-@@ -1692,6 +1726,9 @@ async def me(request: Request):
+@@ -1002,7 +1037,8 @@ async def price_settings_get():
+                   "months": f"{w['months'][0]}-{w['months'][1]}" if w["source"] == "egen" else "11-3",
+                   "weekdays": w["weekdays"] if w["source"] == "egen" else True}
+     return {"ok": True, **c, "power_high": power_high, "source": nordpool.price_source(),
+-            "ha_entity": ew_settings.get("price_ha_entity") or "sensor.nordpool",
++            "ha_entity": ((nordpool.explicit_price_entity() or "") if os.getenv("EW_BYN_ADDON") == "1"
++                          else ew_settings.get("price_ha_entity") or "sensor.nordpool"),
+             "countries": {k: {"name": v["name"], "vat_pct": v["vat_pct"], "currency": v["currency"], "symbol": nordpool.CURRENCY_SYMBOL.get(v["currency"], v["currency"]),
+                                "timezone": v.get("timezone", "Europe/Stockholm"), "areas": v["areas"]}
+                           for k, v in nordpool.COUNTRIES.items()},
+@@ -1038,8 +1074,16 @@ async def price_entities():
+     except Exception as e:
+         return {"ok": False, "error": "Kunde inte läsa Home Assistant", "entities": []}
+     out = []
++    byn = os.getenv("EW_BYN_ADDON") == "1"
++    current_choices = []
+     for st in states:
+         e = st.get("entity_id", "")
++        if byn:
++            if e.startswith(("sensor.byn_", "sensor.smartbox_", "sensor.energywizard_")):
++                continue
++            attrs = st.get("attributes") or {}
++            if e.startswith("sensor.") and "/kwh" in str(attrs.get("unit_of_measurement")).lower():
++                current_choices.append({"id": e, "name": attrs.get("friendly_name") or e})
+         if not (e.startswith("sensor.") or e.startswith("event.")) or e.endswith("_next_day_rates"):
+             continue
+         kind = nordpool.recognize_price_entity(st)
+@@ -1050,13 +1094,17 @@ async def price_entities():
+                         "unit": a.get("unit_of_measurement") or "", "points": n})
+     selected = ew_settings.get("price_ha_entity") or ""
+     auto = False
+-    if not selected and nordpool.price_source() == "ha_nordpool":
++    if byn:
++        selected = nordpool.explicit_price_entity() or ""
++    elif not selected and nordpool.price_source() == "ha_nordpool":
+         auto_e = nordpool.auto_price_entity()[0]          # vald automatiskt (land utan Nord Pool, ingen egen sensor)
+         if auto_e:
+             selected, auto = auto_e, True
+         else:                                            # vald via miljön (PRICE_SOURCE/NORDPOOL_HA_ENTITY)
+             selected = os.environ.get("NORDPOOL_HA_ENTITY", "sensor.nordpool")
+     return {"ok": True, "entities": out, "selected": selected, "auto": auto,
++            **({"byn": True, "fallback": os.getenv("NORDPOOL_HA_ENTITY", ""),
++                "current_choices": current_choices} if byn else {}),
+             "final": nordpool.price_final_mode(),
+             "current_entity": ew_settings.get("price_current_entity") or "",
+             "includes_vat": nordpool.prices_include_vat() if nordpool.price_source() == "ha_nordpool" else
+@@ -1687,15 +1735,25 @@ async def me(request: Request):
+         return {"role": role, "user": user, "pages": [INSTALLS_PAGE], "mode": "fleet",
+                 "default_page": "installationer",
+                 "currency": c["currency"], "currency_symbol": c["symbol"]}
++    default_page = "oversikt"
++    house = {}
+     try:
+-        hidden = _hidden_pages(house_config.load_house_config(HOUSE_CONFIG_FILE))
++        house = house_config.load_house_config(HOUSE_CONFIG_FILE)
++        hidden = _hidden_pages(house)
      except Exception:
          hidden = set()                                    # ingen/trasig installation: visa allt
      pages = [p for p in PAGES if p["built"] and p["id"] not in hidden]
 +    if os.getenv("EW_BYN_ADDON") == "1" and role == "owner":
 +        index = next((i for i, p in enumerate(pages) if p.get("group") == "Utrustning"), len(pages))
 +        pages.insert(index, {"id": "elmatare", "name": "Elmätare", "icon": "⚡", "built": True, "group": "Utrustning"})
++        pages.insert(index, {"id": "entiteter", "name": "Entiteter", "icon": "⚙", "built": True, "group": "Utrustning"})
++        hp = house.get("heat_pump") or {}
++        if hp.get("driver") == "ha_entities" and not hp.get("entities"):
++            default_page = "entiteter"
      if _can_view_installs(role, user):               # owner på utvecklarservern
          pages.insert(len(pages) - 1, INSTALLS_PAGE)
      return {"role": role, "user": user, "pages": pages, "mode": "house",
-@@ -1815,6 +1852,7 @@ async def overview(request: Request):
+-            "default_page": "oversikt",
++            "default_page": default_page,
+             "version": os.environ.get("APP_VERSION", "").strip() or None,
+             "currency": c["currency"], "currency_symbol": c["symbol"]}
+ 
+@@ -1815,6 +1873,7 @@ async def overview(request: Request):
          "has_heat_pump": _has_heat_pump(),
          "has_indoor_sensor": row.get("indoor_temp") is not None,
          "planner_cloud": _planner_cloud_status(),
@@ -629,7 +763,7 @@ index 2237d9c..e67c9c4 100644
          "sthlm_time": str(row["sthlm_time"]),
          "price_24h": [{"t": r[0].isoformat(), "p": float(r[1])} for r in price_hist],
          "heat_battery": _heat_battery(row),
-@@ -1867,6 +1905,8 @@ def _pump_block(row, duty_today=None):
+@@ -1867,6 +1926,8 @@ def _pump_block(row, duty_today=None):
              "compressor_running": row.get("compressor_running"),
              "compressor_frequency_hz": _n(row.get("compressor_frequency_hz")),
              "compressor_power_w": _n(row.get("compressor_power_w")),
@@ -638,7 +772,7 @@ index 2237d9c..e67c9c4 100644
              "heat_produced_kwh_1h": produced, "electric_used_kwh_1h": used,
              "cop_1h": round(produced / used, 1) if produced is not None and used is not None and used >= 0.05 else None,
              "cop_est": _n(row.get("cop")),
-@@ -3485,6 +3525,31 @@ def _build_house_config_yaml(sel: dict) -> str:
+@@ -3485,6 +3546,31 @@ def _build_house_config_yaml(sel: dict) -> str:
              lines.append("    # power_w_invert: true   # om mätaren visar EXPORT som positivt")
          if pm.get("secondary_power_w") and re.fullmatch(r"sensor\.[a-z0-9_]+", str(pm["secondary_power_w"])):
              lines.append(f"  secondary_power_w: {pm['secondary_power_w']}   # annan byggnad - visas, styr inte säkringsskyddet")
@@ -670,48 +804,151 @@ index 2237d9c..e67c9c4 100644
      lines += ["", "fuse:", "  main_fuse_a: 25  # FYLL I - din huvudsäkring i Ampere"]
      heaters = []
      for item in sel.get("heaters") or []:
-@@ -3599,6 +3664,26 @@ def _config_writable() -> bool:
+@@ -3599,6 +3685,29 @@ def _config_writable() -> bool:
      return os.environ.get("HOUSE_CONFIG_WRITABLE") == "1" and os.access(HOUSE_CONFIG_FILE, os.W_OK)
  
  
++@app.api_route("/api/byn/entities", methods=["GET", "POST"])
 +@app.api_route("/api/byn/meters", methods=["GET", "POST"])
-+async def byn_meter_settings(request: Request):
++async def byn_settings(request: Request):
 +    if os.getenv("EW_BYN_ADDON") != "1" or AUTH.session(request)[0] != "owner":
-+        raise HTTPException(403, "Mätarvalen är tillgängliga för ägaren i BYN.")
++        raise HTTPException(403, "Entitetsvalen är tillgängliga för ägaren i BYN.")
 +    import byn_meters
++    import byn_entities
++    editor = byn_entities if request.url.path.endswith("/entities") else byn_meters
 +    try:
 +        if request.method == "GET":
-+            return await asyncio.to_thread(byn_meters.read, HOUSE_CONFIG_FILE)
++            return await asyncio.to_thread(editor.read, HOUSE_CONFIG_FILE)
 +        if not _config_writable():
 +            raise HTTPException(409, "Husfilen är skrivskyddad.")
-+        changed = await asyncio.to_thread(byn_meters.save, HOUSE_CONFIG_FILE, await request.json())
++        changed = await asyncio.to_thread(editor.save, HOUSE_CONFIG_FILE, await request.json())
 +        return {"ok": True, "changed": changed}
 +    except byn_meters.Conflict as exc:
 +        raise HTTPException(409, str(exc)) from exc
 +    except byn_meters.Invalid as exc:
 +        raise HTTPException(400, str(exc)) from exc
 +    except requests.RequestException as exc:
-+        raise HTTPException(503, "Kunde inte läsa effektsensorerna från Home Assistant. Försök igen.") from exc
++        raise HTTPException(503, "Kunde inte läsa entiteterna från Home Assistant. Försök igen.") from exc
 +
 +
  @app.get("/api/house-config-status")
  async def api_house_config_status(request: Request):
      role, _ = AUTH.session(request)
-@@ -3746,7 +3831,7 @@ def _index_html() -> str:
+@@ -3746,7 +3855,7 @@ def _index_html() -> str:
      """index.html med versionsmärkta app.js/style.css/wd2 (?v=innehållets hash). #167: Home Assistant-appen på iOS visade en
      sparad, gammal style.css trots Cache-Control: no-cache - ett nytt filnamn per version hämtas alltid på nytt."""
      import hashlib
 -    assets = ("app.js", "charts.js", "news_systest.js", "style.css", "wd2/wd2.css", "wd2/wd2.js")
-+    assets = ("app.js", "byn_meters.css", "byn_meters.js", "charts.js", "news_systest.js", "style.css", "wd2/wd2.css", "wd2/wd2.js")
++    assets = ("app.js", "byn_meters.css", "byn_meters.js", "byn_entities.js", "charts.js", "news_systest.js", "style.css", "wd2/wd2.css", "wd2/wd2.js")
      files = ("static/index.html", *(f"static/{name}" for name in assets))
      key = tuple(os.path.getmtime(f) for f in files)
      if _INDEX_CACHE["key"] != key:
+diff --git a/webdashboard/byn_entities.py b/webdashboard/byn_entities.py
+new file mode 100644
+index 0000000..c2376a0
+--- /dev/null
++++ b/webdashboard/byn_entities.py
+@@ -0,0 +1,94 @@
++"""Local BYN editor for the Home Assistant heat-pump driver."""
++import hashlib
++import re
++from pathlib import Path
++
++import yaml
++
++import byn_control
++from byn_meters import Conflict, Invalid, _lock, ha_states, replace_config
++
++TEMPERATURES = ("indoor_temp", "outdoor_temp", "forward_temp", "return_temp", "water_temp")
++KEYS = (*TEMPERATURES, "compressor", "degree_minutes", "curve_offset")
++
++
++def _catalog():
++    result = {}
++    for row in ha_states():
++        entity = row.get("entity_id") or ""
++        if (not re.fullmatch(r"(?:sensor|binary_sensor|number)\.[a-z0-9_]+", entity)
++                or re.match(r"\w+\.(?:byn|smartbox|energywizard)_", entity)):
++            continue
++        attrs = row.get("attributes") or {}
++        name = str(attrs.get("friendly_name") or entity)
++        unit = str(attrs.get("unit_of_measurement") or "")
++        text = f"{entity} {name}".casefold()
++        if byn_control.is_offset(row):
++            fields = ["curve_offset"]
++        elif entity.startswith("binary_sensor."):
++            fields = ["compressor"]
++        elif unit.casefold() in ("°c", "℃", "c"):
++            fields = TEMPERATURES
++        elif (unit.casefold() in ("°min", "°cmin", "°c min", "°c·min", "dm", "gm")
++              or re.search(r"degree.?min|gradmin|graadmin|43005", text)):
++            fields = ["degree_minutes"]
++        elif entity.startswith("sensor.") and (unit == "Hz" or
++                (not unit and re.search(r"kompressor|compressor|kompressordrift", text))):
++            fields = ["compressor"]
++        else:
++            continue
++        state = str(row.get("state") or "")[:45]
++        result[entity] = {"name": name, "unit": unit, "fields": fields,
++                          "value": None if state in ("unknown", "unavailable", "") else state}
++    return result
++
++
++def _view(raw):
++    cfg = yaml.safe_load(raw)
++    hp = cfg.get("heat_pump") if isinstance(cfg, dict) else None
++    if not isinstance(hp, dict) or hp.get("driver") != "ha_entities" or hp.get("enabled") is not True:
++        raise Conflict("Den här sidan gäller BYN:s värmepump via Home Assistant. Din befintliga profil är oförändrad.")
++    entities = hp.get("entities") or {}
++    if not isinstance(entities, dict) or any(not isinstance(entities.get(k, ""), str) for k in KEYS):
++        raise Conflict("Pumpen har en anpassad konfiguration. Husfilen är oförändrad.")
++    return cfg, {"revision": hashlib.sha256(raw).hexdigest(),
++                 "entities": {k: entities.get(k, "") for k in KEYS}}
++
++
++def read(path):
++    cfg, view = _view(Path(path).read_bytes())
++    return {**view, "catalog": _catalog(), "live": byn_control.status()["live"],
++            "room_target": bool((cfg["heat_pump"].get("entities") or {}).get("room_target"))}
++
++
++def save(path, body):
++    path = Path(path)
++    if (not isinstance(body, dict) or set(body) != {"revision", "entities"}
++            or not isinstance(body["entities"], dict) or set(body["entities"]) != set(KEYS)):
++        raise Invalid("Ofullständiga entitetsval. Läs in sidan igen.")
++    with _lock:
++        raw = path.read_bytes()
++        cfg, old = _view(raw)
++        if body["revision"] != old["revision"]:
++            raise Conflict("Husfilen har ändrats. Läs in sidan innan du sparar.")
++        if old == body:
++            return False
++        catalog = _catalog()
++        entities = dict(cfg["heat_pump"].get("entities") or {})
++        for key, entity in body["entities"].items():
++            if entity == old["entities"][key]:
++                continue  # Keep a temporarily offline or legacy mapping exactly as it was.
++            if not isinstance(entity, str) or (entity and key not in catalog.get(entity, {}).get("fields", ())):
++                raise Invalid("Välj en kompatibel entitet från Home Assistant.")
++            if entity and key == "curve_offset" and entities.get("room_target"):
++                raise Invalid("Ett separat rumsbörvärde är redan valt. Kurvstyrning kan inte användas samtidigt.")
++            if entity:
++                entities[key] = entity
++            else:
++                entities.pop(key, None)
++        cfg["heat_pump"]["entities"] = entities
++        with byn_control._mutex:
++            if byn_control.status()["live"]:
++                raise Conflict("Slå på skuggläge innan du ändrar pumpens entiteter.")
++            replace_config(path, cfg, raw)
++        return True
 diff --git a/webdashboard/byn_meters.py b/webdashboard/byn_meters.py
 new file mode 100644
-index 0000000..7f1c528
+index 0000000..3de0d2e
 --- /dev/null
 +++ b/webdashboard/byn_meters.py
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,169 @@
 +"""Local BYN meter editor. Write only meter mappings, never the setup wizard."""
 +import hashlib
 +import math
@@ -743,14 +980,18 @@ index 0000000..7f1c528
 +            and not entity.startswith(("sensor.byn_", "sensor.smartbox_", "sensor.energywizard_")))
 +
 +
-+def sensors():
++def ha_states():
 +    r = requests.get(f"{ha._BASE}/states", headers=ha._HEADERS, timeout=12, verify=ha._VERIFY)
 +    r.raise_for_status()
 +    rows = r.json()
 +    if not isinstance(rows, list) or not rows:
 +        raise requests.ConnectionError("Inga tillstånd")
++    return rows
++
++
++def sensors():
 +    result = {}
-+    for row in rows:
++    for row in ha_states():
 +        entity = row.get("entity_id")
 +        attrs = row.get("attributes") or {}
 +        unit = attrs.get("unit_of_measurement")
@@ -859,22 +1100,26 @@ index 0000000..7f1c528
 +            loads.append({"name": name, "power": ids[0] if len(ids) == 1 else ids})
 +        if body["loads"] != old["loads"]:
 +            cfg["loads"] = loads
-+        # The add-on owns a writable directory. Never expose a half-written file
-+        # to config_watch, and never replace edits made during the HA request.
-+        tmp = None
-+        try:
-+            with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as out:
-+                tmp = Path(out.name)
-+                yaml.safe_dump(cfg, out, allow_unicode=True, sort_keys=False)
-+            if path.read_bytes() != raw:
-+                raise Conflict("Husfilen har ändrats. Läs in sidan igen.")
-+            os.replace(tmp, path)
-+        finally:
-+            if tmp is not None:
-+                tmp.unlink(missing_ok=True)
++        replace_config(path, cfg, raw)
 +        return True
++
++
++def replace_config(path, cfg, raw):
++    # The add-on owns a writable directory. Never expose a half-written file
++    # to config_watch, and never replace edits made during the HA request.
++    tmp = None
++    try:
++        with tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8", delete=False) as out:
++            tmp = Path(out.name)
++            yaml.safe_dump(cfg, out, allow_unicode=True, sort_keys=False)
++        if path.read_bytes() != raw:
++            raise Conflict("Husfilen har ändrats. Läs in sidan igen.")
++        os.replace(tmp, path)
++    finally:
++        if tmp is not None:
++            tmp.unlink(missing_ok=True)
 diff --git a/webdashboard/static/app.js b/webdashboard/static/app.js
-index bf83410..c914105 100644
+index bf83410..eedea8d 100644
 --- a/webdashboard/static/app.js
 +++ b/webdashboard/static/app.js
 @@ -650,6 +650,16 @@ async function renderOversikt() {
@@ -924,13 +1169,14 @@ index bf83410..c914105 100644
      if (fillBanner("plannerslot", `<div class="card" id="plannercloudbanner" style="margin-bottom:16px;border-color:var(--acc,#10b981)">
        <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
          <div style="flex:1 1 260px">
-@@ -2475,6 +2497,46 @@ function shadowScopeText(data) {
+@@ -2475,6 +2497,51 @@ function shadowScopeText(data) {
      "Skuggläge gäller övriga enheter. Separat godkända lokala styrenheter kan skriva.";
  }
  
 +function bynScope(data) {
 +  if (!data.active) return "EnergyWizard styr kurvförskjutningen. Skuggläge stoppar nya kommandon och behåller senaste värdet.";
-+  const entry = (data.actions || []).find(a => /^number\.heat_offset_s1_47011=-?\d+$/.test(a.detail));
++  if (!data.offset_entity) return "Välj F730:s kurvförskjutning under Entiteter för att se förslag i skuggläge.";
++  const entry = (data.actions || []).find(a => a.detail?.startsWith(data.offset_entity + "=") && /^-?\d+$/.test(a.detail.split("=")[1]) && a.detail.split("=").length === 2);
 +  if (!entry) return "BYN läser och planerar utan att ändra pumpen. Väntar på första förslaget.";
 +  const offset = Number(entry.detail.split("=")[1]);
 +  return `Senaste loggade förslag (${entry.ts}) är kurvförskjutning ${offset > 0 ? "+" : ""}${offset}. Inget kommando skickades.`;
@@ -940,13 +1186,17 @@ index bf83410..c914105 100644
 +  control.disabled = true;
 +  if (control.type === "checkbox") control.checked = !active;
 +  try {
++    let target;
 +    if (!active) {
++      target = (await api("api/shadow")).offset_entity;
++      if (!target) throw new Error("Välj kurvförskjutning på sidan Entiteter först.");
 +      const dialog = document.createElement("dialog");
 +      dialog.className = "card";
 +      dialog.style.cssText = "width:min(420px,90vw);margin:auto;color:var(--txt);padding:20px";
 +      dialog.innerHTML = `<form method="dialog">
 +        <h3>Vill du låta BYN styra din F730?</h3>
 +        <p>Du väljer själv när BYN tar över. Kontrollera att bara ett system styr värmepumpen.</p>
++        <p>BYN får ändra <strong>${esc(target)}</strong>.</p>
 +        <p>EnergyWizard använder sin egen värmeplan och får ändra kurvförskjutningen. Standardintervallet är −5 till +5. BYN styr inte varmvatten eller elpatron.</p>
 +        <p>Om du slår på skuggläget igen eller startar om appen stannar pumpen på senaste förskjutningen.</p>
 +        <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -961,7 +1211,7 @@ index bf83410..c914105 100644
 +        if (dialog.returnValue !== "enable") return;
 +      } finally { dialog.remove(); }
 +    }
-+    await postJSON("api/shadow", { active, confirm_f730: !active });
++    await postJSON("api/shadow", { active, confirm_f730: !active, offset_entity: target });
 +    location.reload();
 +  } catch (e) {
 +    toast(e.message || "Kunde inte ändra skuggläget");
@@ -971,7 +1221,7 @@ index bf83410..c914105 100644
  async function mountShadow() {
    let d;
    try { d = await api("api/shadow"); } catch (e) { return; }
-@@ -2482,12 +2544,17 @@ async function mountShadow() {
+@@ -2482,12 +2549,17 @@ async function mountShadow() {
    if (!t) return;
    t.checked = d.active;
    t.disabled = d.forced_by_env;
@@ -990,7 +1240,20 @@ index bf83410..c914105 100644
      + (d.actions.length ? `<div class="note" style="margin-bottom:6px">Hade gjort (senaste först):</div>` + d.actions.slice(0, 30).map((a) =>
        `<div style="display:flex;flex-wrap:wrap;column-gap:12px;padding:6px 0;border-top:1px solid var(--line)"><span class="note" style="min-width:120px">${esc(a.ts)}</span>
          <span style="flex:1 1 220px;min-width:0;overflow-wrap:anywhere"><b>${esc(a.what)}</b> <span class="note">${esc(a.detail || "")}</span></span></div>`).join("")
-@@ -3063,7 +3130,12 @@ function pumpCardHtml(p) {
+@@ -2897,9 +2969,11 @@ async function mountPriceSource(slotId, country) {
+   if (!slot) return;
+   slot.innerHTML = `<div class="note">Letar efter prissensorer i Home Assistant…</div>`;
+   let d;
+-  try { d = await api("api/price-entities"); } catch (e) { slot.innerHTML = ""; return; }
++  try { d = await api("api/price-entities"); } catch (e) { slot.textContent = "Kunde inte läsa prissensorer. Läs in sidan igen."; return; }
++  if (d.ok === false) { slot.textContent = d.error || "Kunde inte läsa prissensorer."; return; }
+   if (!slot.isConnected) return;                           // fliken byttes medan hämtningen pågick
+   // #392: Nord Pools öppna portal täcker de här länderna - där behövs ingen prissensor i HA
++  if (d.byn) return mountBynPrice(slot, d);
+   const npAuto = ["NO", "DK", "FI", "EE", "LV", "LT", "DE", "NL", "BE", "AT", "FR", "PL", "GB"].includes(country);
+   const opts = [`<option value="">${country && country !== "SE" ? (npAuto ? "Standard: Nord Pool (automatiskt)" : "Ingen vald") : "Standard: elprisetjustnu.se (Sverige)"}</option>`]
+     .concat(d.entities.map((e) => `<option value="${esc(e.entity_id)}"${e.entity_id === d.selected ? " selected" : ""}>${esc(e.name)} · ${esc(e.integration)}${e.unit ? " · " + esc(e.unit) : ""}</option>`))
+@@ -3063,7 +3137,12 @@ function pumpCardHtml(p) {
    if (p.compressor_running != null) tile("Kompressor", Number(p.compressor_running) ? "Går" : "Vilar");
    if (p.duty && dutyName[p.duty]) tile("Drift", dutyName[p.duty]);
    if (p.compressor_frequency_hz != null) tile("Frekvens", `${fmt(p.compressor_frequency_hz, 0, "")} Hz`);
@@ -1004,7 +1267,7 @@ index bf83410..c914105 100644
    if (p.forward_temp != null) tile("Framledning", fmt(p.forward_temp, 1, "°C"));
    if (p.return_temp != null) tile("Retur", fmt(p.return_temp, 1, "°C"));
    if (p.cop_1h != null) tile("COP, senaste timmen", fmt(p.cop_1h, 1, ""));
-@@ -3123,6 +3195,7 @@ async function renderVarmepump() {
+@@ -3123,6 +3202,7 @@ async function renderVarmepump() {
        <div style="font-size:1.1rem;font-weight:700">♨️ Värmepump</div>
        <div class="note" style="margin-top:4px">Ute ${fmt(d.outdoor_temp, 1, "°C")} · Inne ${fmt(d.indoor_temp, 1, "°C")} (mål ${fmt(d.indoor_target, 1, "°C")})</div>
      </div>
@@ -1012,7 +1275,7 @@ index bf83410..c914105 100644
      ${pumpCardHtml(d.pump)}
      <div class="card" style="margin-bottom:16px" id="pumpmodes"><h2>🔥 Driftläge, senaste 24 timmarna</h2><div class="note">Laddar…</div></div>
      <div class="card" style="margin-bottom:16px">
-@@ -3821,6 +3894,7 @@ function wireSettingsNav() {
+@@ -3821,6 +3901,7 @@ function wireSettingsNav() {
  async function renderInstallningar() {
    const main = document.getElementById("main");
    main.innerHTML = settingsNavHtml(SETTINGS_GROUPS) + settingsGroupHtml("utrustning", `
@@ -1020,7 +1283,7 @@ index bf83410..c914105 100644
      <div class="card" style="margin-bottom:16px">
        <h2>🚗 <span>Dina bilar</span></h2>
        <div id="configuredCars" class="note" aria-live="polite">Laddar…</div>
-@@ -4018,6 +4092,11 @@ function wizardForm() {
+@@ -4018,6 +4099,11 @@ function wizardForm() {
    });
    document.querySelectorAll(".pick").forEach((cb) => { f.picks[cb.dataset.cat] = cb.checked; });
    // Elmätarvalen, generisk styrning och direkt anslutning till växelriktare (samma fel som bilarna)
@@ -1032,7 +1295,7 @@ index bf83410..c914105 100644
    f.selects = {}; ["pm_main", "pm_export", "pm_second", "hp_compressor"].forEach((id) => { const e = document.getElementById(id); if (e) f.selects[id] = e.value; });
    f.generic = {}; document.querySelectorAll(".generic-pick").forEach((cb) => { f.generic[cb.dataset.key] = cb.checked; });
    const v = (id) => { const e = document.getElementById(id); return !e ? undefined : e.type === "checkbox" ? e.checked : e.value; };
-@@ -4067,6 +4146,10 @@ function applyWizardForm(f) {
+@@ -4067,6 +4153,10 @@ function applyWizardForm(f) {
      if (on) on.checked = !!s.on; if (min && s.min) min.value = s.min; if (max && s.max) max.value = s.max;
    });
    document.querySelectorAll(".pick").forEach((cb) => { const v = (f.picks || {})[cb.dataset.cat]; if (v != null) cb.checked = !!v; });
@@ -1043,7 +1306,7 @@ index bf83410..c914105 100644
    Object.entries(f.selects || {}).forEach(([id, val]) => { const e = document.getElementById(id); if (e && [...e.options].some((o) => o.value === val)) e.value = val; });
    document.querySelectorAll(".generic-pick").forEach((cb) => { const v = (f.generic || {})[cb.dataset.key]; if (v != null && cb.checked !== !!v) { cb.checked = !!v; cb.onchange && cb.onchange(); } });
    _pendingFtw = f.ftw || null; applyFtwForm();
-@@ -4182,14 +4265,14 @@ async function runDiscovery(ev, cached) {
+@@ -4182,14 +4272,14 @@ async function runDiscovery(ev, cached) {
      : `<span>Använd</span> <span>effektsensorn</span> ${esc(pm.entities.power_w)}`;
    html += `<div class="card" style="margin-bottom:16px"><h2>⚡ Elmätare / Tibber Pulse</h2>
      <div class="note">Krävs för effektvakten, säkringsskyddet och solladdningen. Bäst är en mätare med ström per fas (t.ex. Tibber Pulse); en smartmätare (HAN/P1) med bara effekt fungerar också.</div>
@@ -1060,7 +1323,7 @@ index bf83410..c914105 100644
    const opt = (sel0) => ps.map((p) => `<option value="${esc(p.entity)}"${p.entity === sel0 ? " selected" : ""}>${esc(p.name)} (${esc(p.entity)}${p.state != null ? ", " + esc(p.state) + " " + esc(p.unit || "") : ""})</option>`).join("");
    if (ps.length) html += `
      <label style="display:flex;flex-direction:column;gap:4px;margin-top:12px"><span class="note">Elmätare för hela huset (valfri effektsensor, + = köper)</span>
-@@ -4197,7 +4280,19 @@ async function runDiscovery(ev, cached) {
+@@ -4197,7 +4287,19 @@ async function runDiscovery(ev, cached) {
      <label style="display:flex;flex-direction:column;gap:4px;margin-top:8px"><span class="note">Säljeffekt (valfri – om mätaren har en egen sensor för export, t.ex. Tibber Pulses "effekt produktion"; då räknas sensorn ovan som köp)</span>
        <select id="pm_export"><option value="">– ingen –</option>${opt("")}</select></label>
      <label style="display:flex;flex-direction:column;gap:4px;margin-top:8px"><span class="note">Mätare för en annan byggnad (valfri, t.ex. ett annex - visas, styr inte säkringsskyddet)</span>
@@ -1081,7 +1344,7 @@ index bf83410..c914105 100644
    html += `</div>`;
  
    html += `<div class="card" style="margin-bottom:16px"><h2>💶 Elpris</h2>
-@@ -4319,6 +4414,12 @@ async function generateConfig(save) {
+@@ -4319,6 +4421,12 @@ async function generateConfig(save) {
    const pmMain = (document.getElementById("pm_main") || {}).value, pmSecond = (document.getElementById("pm_second") || {}).value;
    const pmExport = (document.getElementById("pm_export") || {}).value;
    if (pmMain) sel.power_meter = pmExport ? { driver: "import_export", entities: { import_w: pmMain, export_w: pmExport } } : { driver: "power_w", entities: { power_w: pmMain } };
@@ -1094,16 +1357,18 @@ index bf83410..c914105 100644
    if (pmSecond) sel.power_meter = { ...(sel.power_meter || { driver: "power_w", entities: {} }), secondary_power_w: pmSecond };
    sel.heaters = [];
    document.querySelectorAll(".heat-pick:checked").forEach(cb => {
-@@ -4372,6 +4473,8 @@ function openPage(id, opts) {
+@@ -4372,6 +4480,10 @@ function openPage(id, opts) {
    closeMobileMenu();
    if (id === "oversikt") {
      renderOversikt();
++  } else if (id === "entiteter") {
++    renderBynEntities();
 +  } else if (id === "elmatare") {
 +    renderBynMeters();
    } else if (id === "varmepump") {
      renderVarmepump();
    } else if (id === "nyheter") {
-@@ -4414,6 +4517,14 @@ function openPage(id, opts) {
+@@ -4414,6 +4526,14 @@ function openPage(id, opts) {
  async function renderOm() {
    const main = document.getElementById("main");
    const st = await api("api/planner/status").catch(() => ({ active: false }));
@@ -1118,12 +1383,168 @@ index bf83410..c914105 100644
    const statusBox = st.active
      ? `<div style="margin:14px 0;padding:10px 14px;border-radius:10px;border:1px solid var(--acc,#10b981);background:rgba(16,185,129,.08)">
          <b>✅ Molnoptimeraren är aktiv (Gratis öppen beta)</b>${st.email ? ` <span class="note">· ${esc(st.email)}</span>` : ""}
+diff --git a/webdashboard/static/byn_entities.js b/webdashboard/static/byn_entities.js
+new file mode 100644
+index 0000000..bc6f0d7
+--- /dev/null
++++ b/webdashboard/static/byn_entities.js
+@@ -0,0 +1,150 @@
++// The page edits only the BYN heat pump. Price settings use EnergyWizard's own store.
++async function renderBynEntities() {
++  const main = document.getElementById("main");
++  main.innerHTML = '<div id="byn-meters" class="byn-entities"><div class="placeholder">Hämtar entiteter från Home Assistant…</div></div>';
++  const root = main.firstElementChild;
++  let data;
++  try { data = await api("api/byn/entities"); }
++  catch (err) {
++    root.innerHTML = `<div class="card"><p role="alert">${esc(err.message)}</p><button class="icobtn">Försök igen</button></div>`;
++    root.querySelector("button").onclick = renderBynEntities;
++    return;
++  }
++  if (!root.isConnected) return;
++  const {catalog, entities, revision, live, room_target} = data;
++  const draft = {...entities};
++  const fields = {
++    indoor_temp: ["Inomhustemperatur", "BT50", /bt50|40033/],
++    outdoor_temp: ["Utomhustemperatur", "BT1", /bt1\D|40004/],
++    forward_temp: ["Framledning", "BT2", /bt2\D|40008/],
++    return_temp: ["Returledning", "BT3", /bt3\D|40012/],
++    water_temp: ["Varmvatten", "BT6 eller BT7", /bt[67]\D|40014|40013/],
++    compressor: ["Kompressor", "Frekvens i Hz eller driftstatus", /kompressor|compressor|43136/],
++    degree_minutes: ["Gradminuter", "Valfritt", /gradmin|degree|43005/],
++    curve_offset: ["Kurvförskjutning", "NIBE 47011", /47011/]
++  };
++  root.innerHTML = `<div class="bm-intro">
++    <div><h2>Entiteter</h2><p class="note">NIBE F730 · ${live ? "Aktiv styrning" : "Skuggläge"}</p></div>
++    <a class="icobtn byn-meter-link" href="#/elmatare">Hantera elmätare →</a></div>
++    <section class="card"><h2>Värmepumpens givare</h2>
++      <p class="note">Välj givarna i ditt Home Assistant. Sök på namn, entitets-ID eller givarens beteckning. Du kan spara några i taget.</p>
++      ${live ? '<p role="alert">Slå på skuggläge i översikten innan du byter givare.</p>' : ""}
++      <div id="be-read"></div></section>
++    <section class="card"><h2>Styrning</h2>
++      <p class="note">${room_target ? "Ett separat rumsbörvärde är redan valt. Kurvstyrning är spärrad." :
++        "Välj värmekurvans förskjutning för att se förslag i skuggläge. BYN skickar bara kommandon om du själv aktiverar styrning i översikten."}</p>
++      <div id="be-offset"></div></section>
++    <div class="card bm-footer"><div role="status" aria-live="polite"></div><div class="bm-buttons">
++      <button class="icobtn" data-action="undo">Ångra ändringar</button>
++      <button class="icobtn" data-action="save">Spara entiteter</button></div></div>
++    <section class="card"><h2>Elpris</h2><p class="note">Prissensorn ska innehålla flera prisintervall. Priskällan sparas separat.</p><div id="byn-price"></div></section>`;
++  const status = root.querySelector("[role=status]");
++  const save = root.querySelector("[data-action=save]");
++  const undo = root.querySelector("[data-action=undo]");
++  const desc = (id, key) => {
++    const row = catalog[id];
++    const value = !row?.fields.includes(key) ? "Kontrollera valet" : row.value == null ? "Ej tillgänglig" : row.value + " " + row.unit;
++    return `<span class="bm-label"><strong>${esc(row?.name || id)}</strong>
++      <span class="note">${esc(id)}</span></span><b class="bm-power">${esc(value)}</b>`;
++  };
++  const renderRow = key => {
++    const [label, hint] = fields[key], id = draft[key];
++    const off = live || (room_target && key === "curve_offset");
++    return `<div class="be-row"><div class="bm-intro"><strong>${label}</strong><span class="note">${hint}</span></div>
++      <div class="bm-row"><button type="button" class="bm-meter" data-key="${key}" aria-label="Välj ${label.toLowerCase()}" ${off ? "disabled" : ""}>
++      ${id ? desc(id, key) : "<span>Välj entitet</span>"}<span aria-hidden="true">⌄</span></button>
++      ${id && !off ? `<button class="icobtn" data-clear="${key}" aria-label="Ta bort ${label.toLowerCase()}">Ta bort</button>` : ""}</div></div>`;
++  };
++  function draw() {
++    root.querySelector("#be-read").innerHTML = Object.keys(fields).filter(k => k !== "curve_offset").map(renderRow).join("");
++    root.querySelector("#be-offset").innerHTML = renderRow("curve_offset");
++    const dirty = Object.keys(fields).some(k => entities[k] !== draft[k]);
++    save.disabled = undo.disabled = live || !dirty;
++    status.textContent = dirty ? "Ändringarna är inte sparade." : "";
++  }
++  function pick(key) {
++    const [label, hint, match] = fields[key];
++    const dialog = document.createElement("dialog");
++    dialog.className = "bm-picker";
++    dialog.innerHTML = `<div class="bm-intro"><h2>${label}</h2><button class="icobtn">Avbryt</button></div>
++      <p class="note">${hint} · Välj den entitet som hör till din pump.</p>
++      <input type="search" aria-label="Sök på namn eller entitets-ID" placeholder="Sök på namn eller entitets-ID" autofocus>
++      <div class="bm-choices"></div>`;
++    root.appendChild(dialog);
++    dialog.onclose = () => dialog.remove();
++    dialog.querySelector("button").onclick = () => dialog.close();
++    const search = dialog.querySelector("input"), list = dialog.querySelector(".bm-choices");
++    const text = id => (id + " " + catalog[id].name).toLocaleLowerCase("sv");
++    const ids = Object.keys(catalog).filter(id => catalog[id].fields.includes(key))
++      .sort((a,b) => Number(match.test(text(b))) - Number(match.test(text(a))) || catalog[a].name.localeCompare(catalog[b].name, "sv"));
++    search.oninput = () => {
++      const term = search.value.trim().toLocaleLowerCase("sv");
++      list.innerHTML = ids.filter(id => text(id).includes(term)).map(id =>
++        `<button class="bm-meter" data-id="${esc(id)}">${desc(id,key)}${id === draft[key] ? "<small>Vald</small>" : ""}</button>`
++      ).join("") || '<p class="note">Inga matchande entiteter. Kontrollera namn och enhet i Home Assistant.</p>';
++      list.scrollTop = 0;
++    };
++    list.onclick = e => {
++      const option = e.target.closest("button[data-id]");
++      if (!option) return;
++      draft[key] = option.dataset.id;
++      dialog.close();
++      draw();
++    };
++    search.oninput();
++    dialog.showModal();
++  }
++  root.onclick = e => {
++    const b = e.target.closest("button");
++    if (!b || b.disabled || live) return;
++    if (b.dataset.key) pick(b.dataset.key);
++    if (b.dataset.clear) { draft[b.dataset.clear] = ""; draw(); }
++  };
++  undo.onclick = () => { Object.assign(draft, entities); draw(); };
++  save.onclick = async () => {
++    const edit = [...root.querySelectorAll("button[data-key],button[data-clear],button[data-action]")];
++    edit.forEach(b => b.disabled = true);
++    status.textContent = "Sparar…";
++    try {
++      await postJSON("api/byn/entities", {revision, entities: draft});
++      if (root.isConnected) location.reload();
++    } catch (e) {
++      draw();
++      status.textContent = e.message || "Kunde inte spara entiteterna.";
++    }
++  };
++  draw();
++  mountPriceSource("byn-price");
++}
++
++function mountBynPrice(slot, d) {
++  const choices = (rows, selected, empty) => {
++    const options = [...rows];
++    if (selected && !options.some(o => o.id === selected)) options.unshift({id:selected, name:"Kontrollera sensorn"});
++    return `<option value="">${esc(empty)}</option>` + options.map(o =>
++      `<option value="${esc(o.id)}" ${selected === o.id ? "selected" : ""}>${esc(o.name)} · ${esc(o.id)}</option>`).join("");
++  };
++  const prices = d.entities.map(e => ({id:e.entity_id, name:e.name}));
++  slot.innerHTML = `<div class="be-price">
++    ${prices.length ? "" : '<p class="note">Inga prissensorer med flera prisintervall hittades i Home Assistant.</p>'}
++    <label>Prissensor i Home Assistant<select id="psrc">${choices(prices, d.selected, d.fallback ? "Appens inställning · " + d.fallback : "Ingen vald")}</select></label>
++    <div id="psrcsensor" ${d.selected ? "" : "hidden"}>
++      <label><input id="psrcvat" type="checkbox" ${d.includes_vat ? "checked" : ""}> Priserna inkluderar redan moms</label>
++      <details><summary>Fler prisval</summary>
++      <label>Uppdatering<select id="psrcfinal"><option value="auto">Automatisk</option><option value="true">Slutgiltiga vid publicering</option><option value="false">Var femte minut</option></select></label>
++      <label>Aktuellt pris (valfritt)<select id="psrccurrent">${choices(d.current_choices, d.current_entity, "Ingen extra sensor")}</select></label>
++      </details></div>
++    <button class="icobtn" id="psrcsave">Spara priskälla</button></div>`;
++  const field = id => slot.querySelector("#psrc" + id);
++  field("final").value = d.final;
++  field("").onchange = () => { field("sensor").hidden = !(field("").value || d.fallback); };
++  field("save").onclick = async () => {
++    field("save").disabled = true;
++    try {
++      await postJSON("api/price-source", {ha_entity:field("").value, includes_vat:field("vat").checked,
++        final:field("final").value, current_entity:field("current").value});
++      toast("Priskällan är sparad.");
++      if (slot.isConnected) mountPriceSource(slot.id);
++    } catch (err) { field("save").disabled = false; toast(err.message); }
++  };
++}
 diff --git a/webdashboard/static/byn_meters.css b/webdashboard/static/byn_meters.css
 new file mode 100644
-index 0000000..d4b4653
+index 0000000..fd39094
 --- /dev/null
 +++ b/webdashboard/static/byn_meters.css
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,53 @@
 +.byn-meter-link { margin:10px 0 12px; text-decoration:none; font-weight:650; }
 +#byn-meters { max-width:860px; margin:0 auto 48px; display:grid; gap:16px; }
 +#byn-meters > *, #byn-meters .bm-label { min-width:0; }
@@ -1143,7 +1564,7 @@ index 0000000..d4b4653
 +#byn-meters .bm-meter:disabled { opacity:.55; cursor:default; }
 +#byn-meters .bm-meter:hover:not(:disabled), #byn-meters .icobtn:hover { border-color:var(--acc,#10b981); }
 +#byn-meters .bm-load { padding:14px 0; margin-bottom:12px; border-bottom:1px solid var(--line); }
-+#byn-meters input { width:100%; min-width:0; box-sizing:border-box; font:inherit; margin-top:5px; padding:11px 12px; border-radius:10px; color:var(--txt); background:var(--card2); border:1px solid var(--line); }
++#byn-meters input:not([type=checkbox]) { width:100%; min-width:0; box-sizing:border-box; font:inherit; margin-top:5px; padding:11px 12px; border-radius:10px; color:var(--txt); background:var(--card2); border:1px solid var(--line); }
 +#byn-meters .bm-picker { margin:auto; width:min(600px,94vw); max-height:85dvh; padding:20px; color:var(--txt); background:var(--card,#17222d); border:1px solid var(--line); border-radius:18px; box-shadow:var(--shadow); backdrop-filter:blur(32px); }
 +#byn-meters .bm-picker::backdrop { background:rgba(7,14,24,.64); }
 +#byn-meters .bm-choices { display:grid; gap:6px; margin-top:12px; max-height:52dvh; overflow:auto; overscroll-behavior:contain; }
@@ -1163,16 +1584,30 @@ index 0000000..d4b4653
 +  #byn-meters .bm-buttons { gap:6px; }
 +  #byn-meters .bm-picker { padding:14px; }
 +}
++
++.byn-entities .be-row { margin-top:18px; }
++.byn-entities .be-row + .be-row { padding-top:14px; border-top:1px solid var(--line); }
++.byn-entities .bm-power { font-size:.9em; }
++.be-price { min-width:0; }
++.be-price label, .be-price summary { display:block; margin:12px 0; }
++.be-price summary { cursor:pointer; text-decoration:underline; }
++.be-price select { width:100%; min-width:0; max-width:100%; display:block; margin-top:6px; padding:10px; }
++.be-price input[type=checkbox] { width:auto; accent-color:var(--acc,#10b981); }
++@media(max-width:550px) {
++  #byn-meters.byn-entities .bm-power { white-space:normal; overflow-wrap:anywhere; }
++  .byn-entities .bm-meter .bm-label { flex:1; }
++  #byn-meters.byn-entities .bm-buttons { flex-wrap:wrap; }
++}
 diff --git a/webdashboard/static/byn_meters.js b/webdashboard/static/byn_meters.js
 new file mode 100644
-index 0000000..c07fd5f
+index 0000000..db70236
 --- /dev/null
 +++ b/webdashboard/static/byn_meters.js
 @@ -0,0 +1,145 @@
 +// The BYN editor reads HA power sensors directly, independently of the setup wizard.
 +function bynMeterLink() {
 +  return PAGES.some(p => p.id === "elmatare")
-+    ? '<a href="#/elmatare" class="icobtn byn-meter-link">Hantera elmätare <span aria-hidden="true">→</span></a>' : "";
++    ? '<a href="#/entiteter" class="icobtn byn-meter-link">Välj entiteter <span aria-hidden="true">→</span></a> <a href="#/elmatare" class="icobtn byn-meter-link">Hantera elmätare <span aria-hidden="true">→</span></a>' : "";
 +}
 +
 +async function renderBynMeters(message = "") {
@@ -1315,7 +1750,7 @@ index 0000000..c07fd5f
 +  messageText().textContent = message;
 +}
 diff --git a/webdashboard/static/index.html b/webdashboard/static/index.html
-index 185d65c..ee55d5d 100644
+index 185d65c..b038811 100644
 --- a/webdashboard/static/index.html
 +++ b/webdashboard/static/index.html
 @@ -20,6 +20,7 @@
@@ -1326,16 +1761,17 @@ index 185d65c..ee55d5d 100644
  <script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"></script>
  </head>
  <body>
-@@ -72,6 +73,7 @@
+@@ -72,6 +73,8 @@
  <script src="journal.js"></script>
  <script src="static/charts.js"></script>
  <script src="static/news_systest.js"></script>
 +<script src="static/byn_meters.js"></script>
++<script src="static/byn_entities.js"></script>
  <script src="static/app.js"></script>
  <script src="static/wd2/wd2.js"></script>
  </body>
 diff --git a/webdashboard/static/wd2/wd2.js b/webdashboard/static/wd2/wd2.js
-index 26bc251..6b81603 100644
+index 26bc251..5073174 100644
 --- a/webdashboard/static/wd2/wd2.js
 +++ b/webdashboard/static/wd2/wd2.js
 @@ -34,7 +34,7 @@
@@ -1343,7 +1779,7 @@ index 26bc251..6b81603 100644
    };
    const ico = (k) => `<svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${P[k] || P.grid}</svg>`;
 -  const PAGE_ICON = { oversikt: "home", ekonomi: "coins", elforbrukning: "bolt", elbil: "car", varmepump: "heat", solceller: "sun", spabad: "spa", temperaturer: "therm", prognos: "cloud", historik: "chart", logg: "list", app: "phone", installningar: "sliders", aviseringar: "bell", nyheter: "news", system: "cpu", installationer: "build", kurvlabb: "lab" };
-+  const PAGE_ICON = { oversikt: "home", ekonomi: "coins", elforbrukning: "bolt", elmatare: "bolt", elbil: "car", varmepump: "heat", solceller: "sun", spabad: "spa", temperaturer: "therm", prognos: "cloud", historik: "chart", logg: "list", app: "phone", installningar: "sliders", aviseringar: "bell", nyheter: "news", system: "cpu", installationer: "build", kurvlabb: "lab" };
++  const PAGE_ICON = { oversikt: "home", ekonomi: "coins", elforbrukning: "bolt", entiteter: "sliders", elmatare: "bolt", elbil: "car", varmepump: "heat", solceller: "sun", spabad: "spa", temperaturer: "therm", prognos: "cloud", historik: "chart", logg: "list", app: "phone", installningar: "sliders", aviseringar: "bell", nyheter: "news", system: "cpu", installationer: "build", kurvlabb: "lab" };
  
    // ---------- Kurvlabb som extra sida (bara i wd2) ----------
    function allPages() {
@@ -1352,7 +1788,7 @@ index 26bc251..6b81603 100644
    const BNAV = [
      { id: "oversikt", name: "Hem", icon: "home", ids: ["oversikt", "installationer"] },
 -    { id: "enheter", name: "Enheter", icon: "grid", ids: ["varmepump", "elbil", "solceller", "spabad", "temperaturer"] },
-+    { id: "enheter", name: "Enheter", icon: "grid", ids: ["elmatare", "varmepump", "elbil", "solceller", "spabad", "temperaturer"] },
++    { id: "enheter", name: "Enheter", icon: "grid", ids: ["entiteter", "elmatare", "varmepump", "elbil", "solceller", "spabad", "temperaturer"] },
      { id: "analys", name: "Analys", icon: "chart", ids: ["kurvlabb", "ekonomi", "elforbrukning", "prognos", "historik"] },
      { id: "mer", name: "Mer", icon: "more", ids: [] },
    ];

@@ -10,7 +10,7 @@ BYN använder EnergyWizards lokala planerare och befintliga drivrutin för Home 
 
 1. Låt skuggläget vara på för att observera. BYN läser mätvärden och loggar förslag utan att styra pumpen.
 2. När du själv vill växla ansvarar du för att bara ett system styr. BYN kontrollerar eller ändrar inte Node-RED:s reglage. Om Node-RED levererar priser kan flödet fortsätta i sitt eget skuggläge.
-3. Välj **Stäng av skuggläge** i översikten eller använd reglaget under **Inställningar → Styrning**. Bekräfta med **Aktivera F730-styrning**. BYN får bara ändra `number.heat_offset_s1_47011`. Andra enheter, varmvatten och elpatron får inga styrkommandon från BYN.
+3. Välj **Stäng av skuggläge** i översikten eller använd reglaget under **Inställningar → Styrning**. Bekräfta med **Aktivera F730-styrning**. Kontrollera entitets-ID:t i dialogen. BYN får bara ändra den bekräftade kurvförskjutningen. Andra enheter, varmvatten och elpatron får inga styrkommandon från BYN.
 4. Välj **Slå på skuggläge** för att stoppa nya kommandon. Vid omstart av appen aktiveras skuggläget igen. Pumpen behåller den senast inställda förskjutningen.
 
 ## Installera
@@ -23,7 +23,19 @@ https://github.com/hittepo/energywizard_BYN#codex/byn-f730
 
 Välj **EnergyWizard BYN** och installera. Vid manuell installation kan du i stället packa upp hela mappen `energywizard_byn` under `local_apps` via Samba. Äldre system använder `addons`. Välj **Sök efter uppdateringar** i appbutiken och installera BYN under lokala appar. Se [Home Assistants guide](https://contributors.home-assistant.io/apps/first-app/).
 
-Första bygget kräver internet för basbilder, systempaket, diagram och Python-paket. Starta sedan appen. Öppna webbgränssnittet och välj **Värmepump**. Första mätningen kan dröja ett par minuter. Värden kommer från Home Assistant via Supervisor. Ingen separat HA-token behövs. Visa i sidofältet om du vill.
+Första bygget kräver internet för basbilder, systempaket, diagram och Python-paket. Starta sedan appen. Öppna webbgränssnittet och välj **Entiteter**. Första mätningen kan dröja ett par minuter. Värden kommer från Home Assistant via Supervisor. Ingen separat HA-token behövs. Visa i sidofältet om du vill.
+
+## Välj entiteter
+
+En ny installation börjar med tomma val. Vid uppgradering används de befintliga kopplingarna. Dela installationslänken ovan med andra F730-ägare och behåll husfilen och appens data lokalt.
+
+1. Öppna **Entiteter** i BYN:s sidomeny eller **Enheter → Entiteter** på mobilen. Tryck på ett fält och sök på namn eller entitets-ID. Kontrollera att värdet kommer från rätt pump.
+2. Välj temperaturer i °C för inne (BT50), ute (BT1), framledning (BT2), retur (BT3) och varmvatten (BT6 eller BT7). Välj kompressorfrekvens i Hz eller en driftsignal. Gradminuter är valfritt.
+3. Välj **Kurvförskjutning** för att få förslag i skuggläge. BYN känner igen NIBE-registret 47011 eller motsvarande namn i Home Assistant, till exempel *Värmeförskjutning* eller *Heat offset*. Kontrollera att det är rätt klimatsystem. **Spara entiteter** ändrar bara BYN:s kopplingar. Det går att spara några i taget. Välj **Ta bort** för att rensa en koppling.
+4. Välj en lokal prissensor med tim- eller kvartspriser under **Elpris**. Kontrollera om moms ingår och tryck **Spara priskälla**. Elområde och avgifter finns under **Inställningar**. Kontrollera grundvalet SE4 när du installerar i ett annat område.
+5. Öppna **Hantera elmätare** för momentan effekt. Välj sedan **Värmepump** för att följa resultatet.
+
+Om en givare saknas visas den sparade kopplingen tills du ändrar den. Vid aktiv styrning behöver du slå på skuggläget innan du byter givare. För att aktivera styrning krävs en vald innegivare och bekräftad kurvförskjutning. BYN:s egna resultatsensorer har fasta namn som börjar med `sensor.byn_` och används inte som indata.
 
 ## Effektmätare
 
@@ -38,8 +50,8 @@ Välj **Spara mätare**. BYN läser sedan om husfilen automatiskt. Inställninga
 Alternativt anger du hela entitets-ID:n under Home Assistants **Appar → EnergyWizard BYN → Konfiguration**. Ändra bara de fält du behöver, spara och starta om BYN.
 
 ```yaml
-pump_meter: sensor.varmepump_effekt
-price_sensor: sensor.f730_prisstyrning
+pump_meter: sensor.min_pump_w
+price_sensor: sensor.mina_priser
 extra_meters: []
 ```
 
@@ -57,7 +69,7 @@ extra_meters:
     entity: sensor.torktumlare_effekt
 ```
 
-Appens val av mätare används första gången och när du ändrar motsvarande lista. Val du gör i dashboarden sparas annars i appens egen `house_config.yaml`. Vid byte i dashboarden ersätts hela den valda listan. För pris har en uttryckligen vald sensor i dashboarden företräde. Förinställningen för F730 läser BT1, BT2, BT3, BT6, BT50 och verklig kompressorfrekvens. Entiteter kan justeras i husfilen under `addon_configs`.
+Appens val av mätare används första gången och när du ändrar motsvarande lista. Val du gör i dashboarden sparas annars i appens egen `house_config.yaml`. Vid byte i dashboarden ersätts hela den valda listan. För pris har en uttryckligen vald sensor i dashboarden företräde. Om en äldre appkonfiguration anger en prissensor finns den kvar som alternativ i listan. Du kan byta direkt i BYN.
 
 ## Kontrollera värdena
 
