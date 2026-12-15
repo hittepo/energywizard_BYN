@@ -27,7 +27,15 @@ Första bygget kräver internet för basbilder, systempaket, diagram och Python-
 
 ## Effektmätare
 
-Under **Konfiguration** anger du hela entitets-ID:n. Ändra bara de fält du behöver, spara och starta om BYN.
+Öppna **Elmätare** i BYN:s sidomeny eller **Enheter → Elmätare** på mobilen. Det finns också en genväg **Hantera elmätare** under **Värmepump** och **Inställningar**. Ingen skanning behövs.
+
+- Under **Värmepump** kan du byta mätare genom att trycka på den, eller lägga till flera faser. Välj antingen total effekt eller faserna.
+- Under **Övriga förbrukare** väljer du **Lägg till förbrukare**, söker på namn eller entitets-ID och ger mätaren ett eget namn. Välj **Lägg till fas** om flera mätare ska summeras.
+- Under **Husets huvudmätare** kan du välja en separat sensor för nettoeffekt. Avancerade mätare med flera faser eller separat import och export hanteras i entitetsväljaren.
+
+Välj **Spara mätare**. BYN läser sedan om husfilen automatiskt. Inställningarna för värmepump och övrig utrustning behålls. **Ta bort** påverkar bara kopplingen i BYN när du sparar. Sensorn finns kvar i Home Assistant. **Uppdatera värden** läser av effekterna igen.
+
+Alternativt anger du hela entitets-ID:n under Home Assistants **Appar → EnergyWizard BYN → Konfiguration**. Ändra bara de fält du behöver, spara och starta om BYN.
 
 ```yaml
 pump_meter: sensor.varmepump_effekt
@@ -36,7 +44,7 @@ extra_meters: []
 ```
 
 - **pump_meter** är värmepumpens separata elmätare. Välj aktiv eleffekt i W eller kW. Ange en totalmätare eller separata faser åtskilda med kommatecken. Undvik att kombinera total och faser. Wh och kWh är energi och accepteras inte som momentan effekt.
-- **extra_meters** lägger till andra laster i fördelningen. Huvudmätare väljs separat i EnergyWizards installationsguide. Utan huvudmätare är summan av kända laster ingen komplett husmätning.
+- **extra_meters** lägger till andra laster i fördelningen. Huvudmätare väljs separat i BYN. Utan huvudmätare är summan av kända laster ingen komplett husmätning.
 - **price_sensor** anger sensorn för kvartspriser. F730-flödets `prisintervall` i SEK/kWh före moms stöds, liksom prissensorer med `raw_today` och `raw_tomorrow`. Kontrollera moms och elområde vid byte. Grundinställningen är SE4. En sensor med bara ögonblickspriset räcker inte för en plan.
 
 Exempel på extra mätare

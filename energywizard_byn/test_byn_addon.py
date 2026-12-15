@@ -262,3 +262,112 @@ def test_existing_profile_upgrade_preserves_user_choices(tmp_path, options, monk
     with pytest.raises(bc.Blocked):
         bc.set_shadow(False)
     assert not bc.status()["live"]
+
+
+@pytest.fixture
+def meter_page(tmp_path, options, monkeypatch):
+    monkeypatch.chdir(HERE.parent / "webdashboard")
+    monkeypatch.syspath_prepend(str(Path.cwd()))
+    import app
+    import byn_meters
+    from fastapi.testclient import TestClient
+    cfg, marker = tmp_path / "house.yaml", tmp_path / "inputs.json"
+    configure(options, cfg, marker)
+    monkeypatch.setattr(app, "HOUSE_CONFIG_FILE", str(cfg))
+    monkeypatch.setenv("EW_BYN_ADDON", "1")
+    monkeypatch.setenv("HOUSE_CONFIG_WRITABLE", "1")
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "test")
+    client = TestClient(app.app, client=("172.30.32.2", 1234))
+    client.headers["x-ingress-path"] = "/ingress/test"
+    def sample(entity, value, unit):
+        return {"entity_id": entity, "state": value, "attributes": {"unit_of_measurement": unit}}
+    states = [sample("sensor.varmepump_effekt", "0", "W"), sample("sensor.load", "0.12", "kW"),
+              sample("sensor.grid", "-150", "W"), sample("sensor.byn_pump_el", "45", "W"),
+              sample("sensor.smartbox_effekt", "45", "W"), sample("sensor.energy", "3", "kWh"),
+              sample("sensor.phase", "80", "W"), sample("sensor.offline", "unavailable", "W")]
+    with patch.object(byn_meters.requests, "get") as get:
+        get.return_value.json.return_value = states
+        yield client, cfg, marker
+
+
+def test_meter_editor_reads_stores_and_reloads(meter_page, options):
+    client, cfg, marker = meter_page
+    api = "/api/byn/meters"
+    original = yaml.safe_load(cfg.read_bytes())
+    response = client.get(api)
+    assert response.status_code == 200
+    view = response.json()
+    sensors = view.pop("sensors")
+    assert set(sensors) == {"sensor.varmepump_effekt", "sensor.load", "sensor.grid", "sensor.phase", "sensor.offline"}
+    assert sensors["sensor.offline"]["value"] is None
+    assert sensors["sensor.varmepump_effekt"]["value"] == 0
+    assert view["pump"] == ["sensor.varmepump_effekt"]
+    assert client.post(api, json=view).json()["changed"] is False
+    view["loads"] = [{"name": "Tvätt", "power": ["sensor.load", "sensor.phase"]}]
+    view["main"] = "sensor.grid"
+    assert client.post(api, json=view).json()["changed"] is True
+    assert client.post(api, json=view).status_code == 409
+    configure(options, cfg, marker)
+    saved = yaml.safe_load(cfg.read_bytes())
+    assert saved["heat_pump"] == original["heat_pump"]
+    assert saved["pump_meter"] == original["pump_meter"]
+    assert house_config.custom_loads(saved) == [{"name": "Tvätt", "entities": ["sensor.load", "sensor.phase"]}]
+    assert house_config.power_meter_entities(saved) == {"power_w":"sensor.grid"}
+    latest = client.get(api).json()
+    latest.pop("sensors")
+    assert latest["loads"] == view["loads"]
+    latest.update(loads=[], main="", pump=["sensor.load"])
+    assert client.post(api, json=latest).status_code == 200
+    assert yaml.safe_load(cfg.read_bytes())["pump_meter"] == ["sensor.load"]
+    assert "power_meter" not in yaml.safe_load(cfg.read_bytes())
+    assert "static/byn_meters.js?v=" in client.get("/").text
+
+
+@pytest.mark.parametrize("change", [
+    {"main":"sensor.varmepump_effekt"}, {"pump":["sensor.energy"]},
+    {"pump":["sensor.unknown"]}, {"pump":["sensor.byn_pump_el"]}, {"pump":["sensor.load","sensor.load"]},
+    {"loads":[{"name":"Tvätt", "power":["sensor.varmepump_effekt"]}]},
+    {"loads":[{"name":" ", "power":["sensor.phase"]}]},
+    {"loads":[{"name":"Tvätt", "power":["sensor.phase"]},{"name":"tvätt", "power":["sensor.load"]}]},
+    {"loads":[],"heat_pump":{"enabled":False}},
+])
+def test_bad_meter_changes_cannot_overwrite_house(meter_page, change):
+    client, cfg, _ = meter_page
+    before = cfg.read_bytes()
+    view = client.get("/api/byn/meters").json()
+    view.pop("sensors")
+    view.update(change)
+    assert client.post("/api/byn/meters", json=view).status_code == 400
+    assert cfg.read_bytes() == before
+
+
+def test_meter_editor_preserves_advanced_main_and_limits_writes(meter_page, monkeypatch):
+    client, cfg, _ = meter_page
+    data = yaml.safe_load(cfg.read_bytes())
+    data["power_meter"] = {"driver":"import_export","entities":{"import_w":"sensor.grid","export_w":"sensor.sale"}}
+    cfg.write_text(yaml.safe_dump(data))
+    view = client.get("/api/byn/meters").json()
+    view.pop("sensors")
+    assert view["main"] is None
+    view["loads"] = [{"name":"Tvätt","power":["sensor.load"]}]
+    assert client.post("/api/byn/meters", json=view).status_code == 200
+    assert yaml.safe_load(cfg.read_bytes())["power_meter"] == data["power_meter"]
+    monkeypatch.setenv("HOUSE_CONFIG_WRITABLE", "0")
+    assert client.post("/api/byn/meters", json=view).status_code == 409
+    monkeypatch.delenv("EW_BYN_ADDON")
+    assert client.get("/api/byn/meters").status_code == 403
+
+
+def test_byn_only_allows_the_fixed_discovery_read():
+    import requests
+    import discovery
+    from runtime_byn import discovery_read
+    def allowed(template, service="webdashboard"):
+        request = requests.Request("POST","http://supervisor/core/api/template",json={"template":template}).prepare()
+        return discovery_read(service, request)
+    assert allowed(discovery._TEMPLATE)
+    chunk = discovery._TEMPLATE.replace("{% for s in states %}", "{% for s in (states | list)[150:300] %}")
+    assert allowed(chunk)
+    assert not allowed(discovery._TEMPLATE, "smartbox")
+    assert not allowed(chunk + "unexpected")
+    assert not allowed("{{ states }}")

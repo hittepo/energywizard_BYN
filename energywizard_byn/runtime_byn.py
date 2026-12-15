@@ -1,5 +1,6 @@
 """Local-only process launcher for the Supervisor app, never installed globally."""
 import os
+import json
 import re
 import runpy
 import sys
@@ -44,6 +45,27 @@ def allowed_http(method, url):
         r"/core/api/states/(?:binary_)?sensor\.byn_[a-z0-9_]+", target.path))
 
 
+def discovery_read(service, request):
+    """Allow only EnergyWizard's fixed, read-only HA discovery template and its pages."""
+    if (service != "webdashboard" or request.method != "POST"
+            or request.url != "http://supervisor/core/api/template"):
+        return False
+    import discovery
+    try:
+        body = json.loads(request.body)
+        if not isinstance(body, dict) or set(body) != {"template"}:
+            return False
+        template = body["template"]
+        if template == discovery._TEMPLATE:
+            return True
+        match = re.search(r"\{% for s in \(states \| list\)\[(\d{1,8}):(\d{1,8})\] %\}", template)
+        if not match or int(match[2]) - int(match[1]) != 150:
+            return False
+        return template == discovery._TEMPLATE.replace("{% for s in states %}", match[0])
+    except (TypeError, ValueError):
+        return False
+
+
 def launch(service):
     if service not in ("smartbox", "webdashboard", "ewapp"):
         raise ValueError(service)
@@ -58,7 +80,7 @@ def launch(service):
     send = requests.Session.send
 
     def send_local(session, request, **kwargs):
-        if not allowed_http(request.method, request.url):
+        if not allowed_http(request.method, request.url) and not discovery_read(service, request):
             if service != "smartbox":
                 raise requests.ConnectionError("Tjänsten är avstängd i BYN")
             import byn_control
