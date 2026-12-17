@@ -196,12 +196,176 @@ index 0000000..b16a4a0
 +        return False
 +    state = status()
 +    return state["live"] and state["revision"] == _scope.get() and state["entity"] == body["entity_id"]
+diff --git a/smartbox/byn_curve.py b/smartbox/byn_curve.py
+new file mode 100644
+index 0000000..669e7d6
+--- /dev/null
++++ b/smartbox/byn_curve.py
+@@ -0,0 +1,158 @@
++"""F730 curve decisions. Compare against HA, never against a simulated command."""
++import math
++import os
++from pathlib import Path
++import time
++
++import byn_control as bc
++import byn_heat as heat
++import homeassistant as ha
++import shadow
++
++LIVE = Path("/data/byn-curve.json")
++PREVIEW = Path("/run/byn-curve.json")
++
++
++def read_offset(row, target):
++    try:
++        if not target or row.get("entity_id") != target or not bc.is_offset(row):
++            return None
++        value = float(row["state"])
++        if value.is_integer() and -10 <= value <= 10:
++            return int(value)
++    except (ValueError, KeyError, TypeError):
++        pass
++    return None
++
++
++def write_once(house, mode, value):
++    if (type(value) is not int or not -5 <= value <= 5 or not mode["live"]
++            or not mode.get("revision") or mode["binding"] != bc._binding(house)
++            or mode["entity"] != bc.offset_entity(house) or bc.status() != mode):
++        return False
++    token = bc._scope.set(mode["revision"])
++    try:
++        return ha.set_number_once(mode["entity"], value)
++    finally:
++        bc._scope.reset(token)
++
++
++def tick(house, mode, info, actions, driver, chosen, manual, states, now=None):
++    """Populate info for the quarter log. A service response alone never confirms delivery."""
++    now = int(time.time() if now is None else now)
++    s = heat.settings(house)
++    direct = s["strategy"] == "direct"
++    live = mode["live"]
++    target = bc.offset_entity(house)
++    trace = {}
++    info["curve"] = trace
++    try:
++        heat.validate(s)
++        # Protection and recovery are independent of spot data and the interval timer.
++        hold, note = heat.tick(house, mode, states, now, trace)
++        if not target:
++            return True, "Välj F730:s kurvförskjutning under Entiteter."
++        path = LIVE if live else PREVIEW
++        book = heat.load(path)
++        key = [os.getenv("BYN_SESSION"), mode["revision"], bc._binding(house)]
++        if book.get("key") != key:
++            previous = book.get("changed") if live and book.get("entity") == target else None
++            book = dict(key=key, entity=target, changed=previous)
++        if hold:
++            # The latch has its own recovery and verification state machine.
++            book.pop("expected", None)
++            book.pop("simulated", None)
++            if trace.get("sent") is not None:
++                book.update(sent=trace["sent"], sent_at=trace["sent_at"], changed=now)
++            heat.persist(path, book)
++        # Only count actual values from a successful read, never optimistic HA writes.
++        if live:
++            states = heat.snapshot()
++        elif not ha.last_update_ok:
++            states = {}
++        actual = read_offset(states.get(target, {}), target)
++        trace["actual"] = actual
++        if book.get("sent_at") is not None and book["sent_at"] // 900 == now // 900:
++            trace.update(sent=book["sent"], sent_at=book["sent_at"])
++        if live and actual is not None and actual == book.get("sent"):
++            trace.update(confirmed=actual, confirmed_for=book["sent_at"])
++        if hold:
++            return True, note
++        if heat.pending():
++            return True, "Kontrollera tidigare värmespärr innan prisstyrningen fortsätter."
++        guard = actions.get("byn_guard")
++        level = info.get("level")
++        if direct:
++            trace["plan"] = s.get(str(level)+"_offset")
++        if guard:
++            wanted = driver.offset_for(chosen)
++            detail = "Temperaturstyrning · " + guard + "."
++        elif manual in ("on", "off"):
++            wanted = s["cheap_offset" if manual == "on" else "dear_offset"] if direct else driver.offset_for(chosen)
++            detail = "Manuellt val."
++        elif info.get("price") is None or (s["strategy"] != "ew" and level not in ("cheap","normal","dear")):
++            return True, "Prisunderlag saknas. Ingen prisändring av kurvan."
++        elif direct:
++            wanted = trace["plan"]
++            detail = {"cheap":"Billig el.", "normal":"Normalpris.", "dear":"Dyr el."}[level]
++        else:
++            import byn_prices
++            wanted = driver.offset_for(chosen)
++            detail = byn_prices.reason(actions, actions.get("byn_requested", chosen), chosen)
++        trace["wanted"] = wanted
++        if actual is None:
++            return True, "Kan inte läsa aktuell kurvförskjutning från Home Assistant."
++        if type(wanted) is not int or not -5 <= wanted <= 5:
++            return True, "Förslaget ligger utanför tillåtet intervall, −5 till +5."
++        if s["rooms"]:
++            room = heat.average(s, states, now)
++        else:
++            entity = house["heat_pump"]["entities"].get("indoor_temp")
++            room = heat.room_value(states.get(entity, {}), now)
++        if room is None:
++            return True, "Kontrollera innegivarna. Ett mätvärde saknas eller är äldre än två timmar."
++        if direct and not guard and room >= s["maximum"] and wanted > actual:
++            return True, "Maxgränsen är nådd. Ingen prishöjning av kurvan."
++        if live and "expected" in book:
++            if book["expected"] != actual:
++                if not book.get("verified") and now - book["changed"] < 180:
++                    return True, "Inväntar återläsning från Home Assistant."
++                return True, "Kurvan avviker från BYN:s kommando. Kontrollera pumpen och återaktivera via skuggläge."
++            if not book.get("verified"):
++                book["verified"] = True
++                heat.persist(path, book)
++        effective = actual if live else book.get("simulated", actual)
++        if effective == wanted:
++            return False, detail + (" Kurvan stämmer i Home Assistant." if live else " Oförändrat förslag.")
++        if direct and not guard and manual not in ("on", "off") and book.get("changed") is not None:
++            remaining = book["changed"] + s["interval"] * 60 - now
++            if remaining > 0:
++                trace["next_at"] = now + remaining
++                return True, f"Väntar {math.ceil(remaining/60)} min till nästa tillåtna prisändring."
++        if not live:
++            shadow.record("Värmepump (HA, kurva)", f"{target}={wanted}")
++            book.update(simulated=wanted, changed=now)
++            heat.persist(path, book)
++            return False, detail + " Skuggläge, inget skickat."
++        # Persist an attempt before dispatch. A timeout must not trigger blind retries.
++        book.update(expected=wanted, verified=False, changed=now)
++        heat.persist(path, book)
++        if not write_once(house, mode, wanted):
++            return True, "Kommandot saknar kvittens. Kontrollera återläsningen."
++        book.update(sent=wanted, sent_at=now)
++        trace.update(sent=wanted, sent_at=now)
++        trace.pop("confirmed", None)
++        trace.pop("confirmed_for", None)
++        heat.persist(path, book)
++        # The pre-write reading is not evidence that the new command landed.
++        trace["actual"] = None
++        after = read_offset(heat.snapshot().get(target, {}), target)
++        trace["actual"] = after
++        if after == wanted:
++            trace.update(confirmed=after, confirmed_for=now)
++            book["verified"] = True
++            heat.persist(path, book)
++            return False, detail + " Bekräftat i Home Assistant."
++        return True, "Skickat. Inväntar återläsning från Home Assistant."
++    except Exception as exc:
++        return True, f"Kurvstyrningen pausad ({type(exc).__name__}). Kontrollera givare och återläsning."
 diff --git a/smartbox/byn_heat.py b/smartbox/byn_heat.py
 new file mode 100644
-index 0000000..32842b3
+index 0000000..7430ec0
 --- /dev/null
 +++ b/smartbox/byn_heat.py
-@@ -0,0 +1,334 @@
+@@ -0,0 +1,355 @@
 +"""BYN's optional room-temperature latch. Never writes degree minutes or compressor state."""
 +from datetime import datetime
 +import hashlib
@@ -216,6 +380,7 @@ index 0000000..32842b3
 +import byn_control as bc
 +
 +DEFAULT = dict(strategy="ew", delta=20, normal=21.5, maximum=24., restart=22., offset=-10,
++               cheap_offset=2, normal_offset=0, dear_offset=-2, interval=30,
 +               enabled=False, rooms=[], allow="", humidity_sensors=[], humidity_boost=False)
 +OWNER = Path("/data/byn-heat-owner.json")
 +PREVIEW = Path("/run/byn-heat-preview.json")
@@ -234,7 +399,7 @@ index 0000000..32842b3
 +
 +
 +def validate(s):
-+    if (set(s) != set(DEFAULT) or type(s["enabled"]) is not bool or s["strategy"] not in ("ew", "mean")
++    if (set(s) != set(DEFAULT) or type(s["enabled"]) is not bool or s["strategy"] not in ("ew", "mean", "direct")
 +            or not isinstance(s["rooms"], list) or not isinstance(s["allow"], str)):
 +        raise ValueError("Kontrollera värmeinställningarna.")
 +    for key, lo, hi in (("normal", 14, 26), ("maximum", 16, 30), ("restart", 15, 29.5),
@@ -243,6 +408,13 @@ index 0000000..32842b3
 +        if (type(v) not in (int, float) or not lo <= v <= hi
 +                or (key in ("offset", "delta") and type(v) is not int)):
 +            raise ValueError(f"Värdet för {key} ska vara mellan {lo} och {hi}.")
++    offsets = [s[k+"_offset"] for k in ("cheap","normal","dear")]
++    if any(type(x) is not int or not -5 <= x <= 5 for x in offsets):
++        raise ValueError("Ange hela kurvsteg från −5 till +5.")
++    if s["strategy"] == "direct" and not offsets[0] >= offsets[1] >= offsets[2]:
++        raise ValueError("Billigt ska vara minst lika högt som normalt och dyrt högst lika högt som normalt.")
++    if type(s["interval"]) is not int or not 1 <= s["interval"] <= 240:
++        raise ValueError("Välj 1–240 hela minuter mellan prisändringar.")
 +    if s["restart"] >= s["maximum"]:
 +        raise ValueError("Återstart måste ligga under maxtemperaturen.")
 +    if (any(not isinstance(e, str) or not re.fullmatch(r"sensor\.[a-z0-9_]+", e)
@@ -523,7 +695,7 @@ index 0000000..32842b3
 +    return True, f"Värmespärr · väntar på rumssnitt ≤ {s['restart']:g} °C."
 +
 +
-+def tick(house, mode, states, now):
++def tick(house, mode, states, now, trace=None):
 +    if not settings(house)["enabled"]:
 +        return False, ""
 +    try:
@@ -533,15 +705,28 @@ index 0000000..32842b3
 +            # Capture offset, GM, frequency, switch and rooms in a single fresh HA response.
 +            states = snapshot()
 +            now = time.time()
-+        return execute(house, mode, states, now, lambda op, v: bc.heat_command(house, mode, op, v))
++        def send(op, value):
++            if trace is not None and op == "offset":
++                trace["wanted"] = value
++            ok = bc.heat_command(house, mode, op, value)
++            if trace is not None and ok and op == "offset":
++                trace.update(sent=value, sent_at=int(now))
++            return ok
++        hold, note = execute(house, mode, states, now, send)
++        if trace is not None and hold:
++            owner = load(OWNER if mode["live"] else PREVIEW)
++            if owner.get("key") == binding(house):
++                trace.setdefault("wanted", owner["before"] if owner.get("phase") in ("restore","opening")
++                                 else settings(house)["offset"])
++        return hold, note
 +    except Exception as exc:
 +        return True, f"Värmespärren saknar bekräftelse ({type(exc).__name__}). Kontrollera pumpen."
 diff --git a/smartbox/byn_prices.py b/smartbox/byn_prices.py
 new file mode 100644
-index 0000000..9d98c97
+index 0000000..55eca6e
 --- /dev/null
 +++ b/smartbox/byn_prices.py
-@@ -0,0 +1,226 @@
+@@ -0,0 +1,238 @@
 +"""BYN price classes and the local 15-minute decision journal."""
 +from datetime import datetime, timedelta, timezone
 +import json
@@ -634,7 +819,9 @@ index 0000000..9d98c97
 +    mean = strategy.get("byn_mean")
 +    if mean is None:
 +        mean = source_mean(states.get(nordpool.explicit_price_entity(), {}), local)
-+    price = None if strategy.get("price_fallback") else current
++    price = None if strategy.get("price_fallback") or not nordpool.explicit_price_entity() else current
++    if price is not None and not math.isfinite(price):
++        price = None
 +    return {"price": price, "mean": mean, "level": classify(price, mean, s["delta"]),
 +            "strategy":s["strategy"], "delta":s["delta"], "normal":s["normal"]}
 +
@@ -654,8 +841,9 @@ index 0000000..9d98c97
 +
 +def report(now, info, actions, chosen, indoor, avg, hold, note, live):
 +    requested = float(actions.get("byn_requested", chosen))
-+    entry = dict(info, requested=requested, final=None if hold else chosen,
-+                 reason=note if hold else reason(actions, requested, chosen), status=note,
++    direct = info["strategy"] == "direct"
++    entry = dict(info, requested=None if direct else requested, final=None if hold or direct else chosen,
++                 reason=note or reason(actions, requested, chosen), status=note,
 +                 held=hold, indoor=indoor, average=avg, live=live, ts=int(now.timestamp()))
 +    entry["level"] = actions.get("byn_level", info["level"])
 +    record(now, entry)
@@ -679,6 +867,7 @@ index 0000000..9d98c97
 +    cheap, dear, count, mx = temperatures(db)
 +    goals = targets(s, cheap, dear)
 +    original = s["strategy"] == "ew"
++    direct = s["strategy"] == "direct"
 +    calc = {}
 +    if original and rows:
 +        filled = nordpool.quarter_price_profile(rows, day, end)
@@ -706,9 +895,10 @@ index 0000000..9d98c97
 +        else:
 +            level = classify(p, mean, s["delta"])
 +            desired = goals[level] if level != "missing" else None
++        planned = {"curve":{"plan":s.get(level+"_offset")}} if direct and t not in decisions else {}
 +        pts.append({"slot":t,"t":local.strftime("%Y-%m-%dT%H:%M"), "price":p,
-+                    "level":level, "requested":desired, **decisions.get(t,{})})
-+    return dict(points=pts, mean=mean, low=lo, high=hi, original=original)
++                    "level":level, "requested":None if direct else desired, **planned, **decisions.get(t,{})})
++    return dict(points=pts, mean=mean, low=lo, high=hi, original=original, direct=direct)
 +
 +
 +def curves(db, day, end, s):
@@ -731,6 +921,9 @@ index 0000000..9d98c97
 +            pt["target"] = pt["final"]
 +        elif t < current:
 +            pt["requested"] = None
++            pt.pop("curve", None)
++            if d["direct"]:
++                pt["target"] = None
 +        pt["future"] = t > current
 +    return d
 +
@@ -752,12 +945,16 @@ index 0000000..9d98c97
 +                windows.append([t,t+900,level,pt["requested"]])
 +    items = []
 +    for a,b,level,temp in windows:
++        offset = s.get(level+"_offset") if s["strategy"] == "direct" else None
++        detail = f"Önskat mål {temp:g} °C" if temp is not None else "Väntar på prisunderlag."
++        if offset is not None:
++            detail = f"Kurvförskjutning {offset:+d}" if offset else "Kurvförskjutning 0"
 +        start = datetime.fromtimestamp(a,now.tzinfo)
 +        end = datetime.fromtimestamp(b,now.tzinfo)
 +        items.append({"kind":"heat", "active":start<=now<end, "start":start.isoformat(), "end":end.isoformat(),
 +                      "mode":{"cheap":"CHEAP","dear":"EXPENSIVE"}.get(level,"COMFORT"),
 +                      "title":"🌡️ "+LABEL[level], "when":_span(max(start,now),end,now),
-+                      "detail":f"Önskat mål {temp:g} °C" if temp is not None else "Väntar på prisunderlag."})
++                      "detail":detail})
 +    return items
 +
 +
@@ -769,7 +966,7 @@ index 0000000..9d98c97
 +        return v
 +    return None
 diff --git a/smartbox/drivers/heatpump_ha_entities.py b/smartbox/drivers/heatpump_ha_entities.py
-index ab0da53..6e5d6c6 100644
+index ab0da53..4453e97 100644
 --- a/smartbox/drivers/heatpump_ha_entities.py
 +++ b/smartbox/drivers/heatpump_ha_entities.py
 @@ -69,6 +69,9 @@ class HaEntitiesHeatPumpDriver(HeatPumpDriver):
@@ -782,6 +979,27 @@ index ab0da53..6e5d6c6 100644
          out["compressor_power_kw"] = None
          out["compressor_power_w"] = self._power_w()
          out["pump_duty"] = self._duty(out["compressor_power_w"])
+@@ -111,7 +114,7 @@ class HaEntitiesHeatPumpDriver(HeatPumpDriver):
+             return True
+         return homeassistant.set_number(ent, v)
+ 
+-    def _set_offset_for(self, target_c: float) -> bool:
++    def offset_for(self, target_c: float) -> int:
+         def num(k, d):
+             try:
+                 return float(self._cfg.get(k, d))
+@@ -119,7 +122,10 @@ class HaEntitiesHeatPumpDriver(HeatPumpDriver):
+                 return d
+         # offset_normal: husets vanliga förskjutning (t.ex. +1), som offset_base_c motsvarar; offset_min/max är absoluta
+         steps = num("offset_normal", 0.0) + num("offset_steps_per_c", 2.0) * (float(target_c) - num("offset_base_c", 20.5))
+-        off = int(round(min(max(steps, num("offset_min", -5.0)), num("offset_max", 5.0))))
++        return int(round(min(max(steps, num("offset_min", -5.0)), num("offset_max", 5.0))))
++
++    def _set_offset_for(self, target_c: float) -> bool:
++        off = self.offset_for(target_c)
+         ent = self._e["curve_offset"]
+         from drivers.host import shadow
+         if shadow.active():
 diff --git a/smartbox/energy_balance.py b/smartbox/energy_balance.py
 index 69e1468..042c040 100644
 --- a/smartbox/energy_balance.py
@@ -860,15 +1078,28 @@ index 69e1468..042c040 100644
  
  def estimate_cop(forward_c, brine_in_c):
 diff --git a/smartbox/gpm.py b/smartbox/gpm.py
-index 8ede207..e4943ae 100644
+index 8ede207..3d7aa53 100644
 --- a/smartbox/gpm.py
 +++ b/smartbox/gpm.py
+@@ -374,10 +374,10 @@ class GlobalPriorityManager:
+                     "ev_solar_last_eval_time", "ev_solar_target_amps", "ev_solar_target_phases", "ev_solar_charge_active", "ev_solar_phase_pause",
+                     "ev_solar_started_at", "last_global_phase_switch", "avg_net_history", "spa_solar_since", "spa_cooldown_until",
+                     "prio5_hysteresis_active", "no_sensor_lowered_since", "no_sensor_recover_until", "high_load_start_time", "high_load_notified",
+-                    "hw_solar_since", "house_solar_since", "last_price_mode", "fb_ramp_sp", "fb_ramp_at")
++                    "hw_solar_since", "house_solar_since", "last_price_mode", "fb_ramp_sp", "fb_ramp_at", "_byn_held_target")
+ 
+     # De som INTE sätts i __init__ (skapas först när en gren körs): saknas de i en ögonblicksbild tas de bort vid import.
+-    DYNAMIC_STATE_FIELDS = ("ev_solar_started_at", "hw_solar_since", "house_solar_since", "last_price_mode")
++    DYNAMIC_STATE_FIELDS = ("ev_solar_started_at", "hw_solar_since", "house_solar_since", "last_price_mode", "_byn_held_target")
+ 
+     @staticmethod
+     def _enc_state(v):
 @@ -481,7 +481,11 @@ class GlobalPriorityManager:
              elif price_cmp >= (dyn_limit + hysteresis):
                  self.last_price_mode = "EXPENSIVE"
              
 +        byn = state.get("byn_info") or {}
-+        mean_mode = byn.get("strategy") == "mean"
++        mean_mode = byn.get("strategy") in ("mean", "direct")
          base_pump_mode = self.last_price_mode
 +        if mean_mode:
 +            base_pump_mode = "EXPENSIVE" if byn["level"] == "dear" else "CHEAP"
@@ -884,7 +1115,7 @@ index 8ede207..e4943ae 100644
          actions = {
              "spa_target": state.get('spa_low_temp', 15.0),
              "spa_eco": True,
-@@ -515,7 +521,17 @@ class GlobalPriorityManager:
+@@ -515,7 +521,20 @@ class GlobalPriorityManager:
          
          symbol = nordpool.cost_settings().get("symbol", "kr")
          _pt = f"{price_cmp:.2f} {symbol}" + (f" inkl. tidstariff {tou_now:.2f}" if tou_now else "")
@@ -898,12 +1129,15 @@ index 8ede207..e4943ae 100644
 +        if mean_mode:
 +            from byn_prices import LABEL
 +            actions["space_heat_price_high"] = byn["level"] == "dear"
-+            actions["log"].append(f"BYN · {LABEL[byn['level']]} · önskat {pump_target:g} °C")
++            if byn.get("strategy") == "direct":
++                actions["log"].append(f"BYN · {LABEL[byn['level']]} · F730 styrs med valda kurvsteg.")
++            else:
++                actions["log"].append(f"BYN · {LABEL[byn['level']]} · önskat {pump_target:g} °C")
 +        elif base_pump_mode == "CHEAP":
              actions["log"].append(f"🟢 Grundläge: Billig el ({_pt} <= {dyn_limit - hysteresis:.2f} {symbol}). Värmepump och Varmvatten i normaldrift.")
          elif price_cmp < (dyn_limit + hysteresis):
              actions["log"].append(f"⏸️ Grundläge: Gråzon ({_pt}). Ligger kvar i läge '{base_pump_mode}'.")
-@@ -1168,7 +1184,9 @@ class GlobalPriorityManager:
+@@ -1168,7 +1187,9 @@ class GlobalPriorityManager:
              dynamic_indoor_max = indoor_max - 0.3 if is_heating_fast_by_sun else indoor_max      # var 22,2 fast (= 0,3 under 22,5)
  
              # 2. Aktivera Hysteres om vi når taket
@@ -914,7 +1148,7 @@ index 8ede207..e4943ae 100644
                  self.prio5_hysteresis_active = True
                  
              # 3. Släpp Hysteres först när vi sjunkit under komfortgolvet (eller åtminstone 0.5 under max)
-@@ -1235,6 +1253,8 @@ class GlobalPriorityManager:
+@@ -1235,6 +1256,8 @@ class GlobalPriorityManager:
                      actions["pump_target_temp"] = target_t
                      heat_override = "sommarläget"
                      actions["log"].append(f"☀️ Prio 5 (HUS): Sommar-läge aktivt (5-dygnsmedel ute: {outdoor_avg_5d:.1f}°C). Blockerar billig nattvärme för att inte kringgå Värmestoppet.")
@@ -923,12 +1157,57 @@ index 8ede207..e4943ae 100644
                  else:
                      # Sol väntas (nästa dagsljus): den värmer huset genom fönstren, så nattens/morgonens lagring blir mindre
                      # och ingen extra överladdning görs (2026-11-04: lagrat till 23,3 °C inför en solig dag).
-@@ -1735,14 +1755,18 @@ class GlobalPriorityManager:
+@@ -1295,7 +1318,7 @@ class GlobalPriorityManager:
+         # nära golvet -> golv + 1, billigt -> billig temp + 1 tills huset är 0,5 °C under maxgränsen. Över maxgränsen
+         # tar den hårda stoppen ovan över. Backtest mars-nov 2026: ~270 kr, golvet hölls (lägst 19,8 °C kort).
+         # Lägen: av (standard) / skugga (loggar bara) / på. Gäller inte vid hård stopp, kyla, solöverskott eller sommar.
+-        fb_mode = state.get('heat_feedback') or "av"
++        fb_mode = "av" if byn.get("strategy") == "direct" else (state.get('heat_feedback') or "av")
+         if (fb_mode in ("skugga", "på") and indoor_temp is not None and not is_summer
+                 and not self.prio5_hysteresis_active and not (indoor_temp < indoor_min)
+                 and actions["pump_mode"] in ("CHEAP", "EXPENSIVE")
+@@ -1543,6 +1566,9 @@ class GlobalPriorityManager:
+             _keep = _same or actions.get("heat_feedback_for_mode") == self.current_pump_mode
+             if _keep:
+                 pass
++            elif mean_mode and self.current_pump_mode == "CHEAP":
++                # Normal and cheap share a compressor mode, not a setpoint.
++                actions["pump_target_temp"] = getattr(self, "_byn_held_target", byn["normal"])
+             elif self.current_pump_mode == "CHEAP":
+                 actions["pump_target_temp"] = state.get('temp_cheap', 22.0)
+             else:
+@@ -1562,9 +1588,16 @@ class GlobalPriorityManager:
+                 self.current_pump_mode = actions["pump_mode"]
+                 actions["log"].append(f"⚙️ Prio 8 (KOMPRESSOR): Byter läge till {actions['pump_mode']}, låser i {lock_mins} minuter.")
+ 
++        if mean_mode and not heat_override and actions["pump_mode"] == base_pump_mode:
++            self._byn_held_target = pump_target
++        if byn:
++            actions["byn_guard"] = heat_override
++
+         # --- Prio 9: WATCHDOG & FAILSAFE ---
+         seconds_since_hb = (now - state.get('last_heartbeat', now)).total_seconds()
+         if seconds_since_hb > 45 * 60:
++            if byn:
++                actions["byn_guard"] = "förlorad kontakt"
+             outdoor = state.get('outdoor_temp')
+             if outdoor is not None and outdoor > 16.0:
+                 actions["pump_target_temp"] = 15.0  # Värm inte huset i onödan på sommaren
+@@ -1698,6 +1731,8 @@ class GlobalPriorityManager:
+                     else:
+                         # Tvinga kompressorn att stanna helt omedelbart genom att sätta börvärden långt under verkligheten
+                         actions["pump_target_temp"] = min(state.get('indoor_min', 19.0) - 1.0, 15.0)
++                        if byn:
++                            actions["byn_guard"] = "effektgränsen"
+                         actions["water_target_temp"] = 10.0
+                         actions["pump_run_water"] = False
+                         actions["pump_mode"] = "EXPENSIVE"
+@@ -1735,14 +1770,18 @@ class GlobalPriorityManager:
          # 55% RH eller lägre: ingen ändring. 75% eller mer: +1.0°C. Linjärt däremellan.
          # Hoppar över bortaläge och när Prio 5 stoppar värmen för att det är för varmt inne.
          indoor_hum = state.get('indoor_humidity')
 -        if (indoor_hum is not None and not state.get('away_mode_active')
-+        if (indoor_hum is not None and (not byn or state.get("byn_humidity_boost") is True)
++        if (indoor_hum is not None and byn.get("strategy") != "direct" and (not byn or state.get("byn_humidity_boost") is True)
 +                and not state.get('away_mode_active')
                  and not getattr(self, 'prio5_hysteresis_active', False)
                  and actions.get("pump_target_temp") is not None):
@@ -1008,7 +1287,7 @@ index 72a50e8..6f1488a 100644
              **hot_water_power.log_fields(p),
              "hot_water_boost_active": p.get('hot_water_boost_active') if type(p.get('hot_water_boost_active')) is bool else None,
 diff --git a/smartbox/main.py b/smartbox/main.py
-index d6b5df4..c3cc4ed 100644
+index d6b5df4..0c38ef6 100644
 --- a/smartbox/main.py
 +++ b/smartbox/main.py
 @@ -537,6 +537,7 @@ indoor_temp          = None  # FIX: för-initieras så pumpen offline vid uppsta
@@ -1125,29 +1404,22 @@ index d6b5df4..c3cc4ed 100644
                  actual_pump_setpoint = pump_data.get("room_temp_setpoint") if pump_data else None
                  needs_update = False
                  # #865: logga bara journalavvikelse när vi redan skickat detta börvärde i ett tidigare varv
-@@ -3339,11 +3367,19 @@ while True:
+@@ -3339,7 +3367,13 @@ while True:
                  elif last_sent_temp != current_chosen_temp:
                      needs_update = True
                  
 -                if needs_update and not system_test.active() and not _space_heat.owns_room_control:
 +                if _byn_mode is not None and not system_test.active() and not _space_heat.owns_room_control:
-+                    _byn_hold, _byn_note = byn_heat.tick(house_cfg, _byn_mode, homeassistant._states_cache, time.time())
-+                    if _byn_hold:
-+                        last_sent_temp = None
-+                        print("BYN · " + ("Skuggläge · " if not _byn_mode["live"] else "") + _byn_note)
-+                if needs_update and not _byn_hold and not system_test.active() and not _space_heat.owns_room_control:
++                    import byn_curve
++                    _byn_hold, _byn_note = byn_curve.tick(
++                        house_cfg, _byn_mode, _byn_info, gpm_actions, heat_pump_driver,
++                        current_chosen_temp / 10.0, ov_heat, homeassistant._states_cache)
++                    print("BYN · " + ("Skuggläge · " if not _byn_mode["live"] else "") + _byn_note)
++                elif needs_update and _byn_mode is None and not system_test.active() and not _space_heat.owns_room_control:
                      print(f"🔧 Sätter pumpens måltemp till {current_chosen_temp/10.0}°C...")
                      # Drivrutinerna tar °C (HeatPumpDriver.set_room_temp); current_chosen_temp är i tiondelar (issue #151:
                      # NIBE/myUplink/climate fick 200 °C i stället för 20,0). Thermia räknar om till tiondelar själv.
--                    if heat_pump_driver.set_room_temp(current_chosen_temp / 10.0): last_sent_temp = current_chosen_temp
-+                    if _byn_mode is not None:
-+                        if byn_control.set_room_temp(heat_pump_driver, current_chosen_temp / 10.0, house_cfg, _byn_mode):
-+                            last_sent_temp = current_chosen_temp
-+                    elif heat_pump_driver.set_room_temp(current_chosen_temp / 10.0): last_sent_temp = current_chosen_temp
-             else:
-                 ov_pump_mode = all_overrides.get("pump_operating_mode", "auto")
-                 try:
-@@ -3395,6 +3431,11 @@ while True:
+@@ -3395,6 +3429,11 @@ while True:
                      solar_limit_debounce_counter = 0
  
              # Spabad
@@ -1159,7 +1431,7 @@ index d6b5df4..c3cc4ed 100644
              new_spa_target = gpm_actions["spa_target"]
              new_spa_eco = gpm_actions["spa_eco"]
              actual_spa_target = gecko_data.get("target_temp") if gecko_data else None
-@@ -3572,7 +3613,12 @@ while True:
+@@ -3572,7 +3611,12 @@ while True:
  
              # COP Estimering
              cop = None
@@ -1173,7 +1445,7 @@ index d6b5df4..c3cc4ed 100644
              if pump_data and pump_data.get("compressor_running") == 1:
                  cop = energy_balance.estimate_cop(pump_data.get("forward_temp"), pump_data.get("brine_in_temp"))
                  # Saknas framledning eller köldbärare (givare ur) är COP och värmeeffekt okända, inte uppskattade på 0 °C
-@@ -3693,7 +3739,7 @@ while True:
+@@ -3693,7 +3737,7 @@ while True:
                  avg_hl1, avg_hl2, avg_hl3, avg_tot,  # Använder Tibber faser för loggning här
                  consumed_kwh, current_kwh,
                  cloud_cover, wind_speed, avg_net, wind_dir,
@@ -1182,7 +1454,7 @@ index d6b5df4..c3cc4ed 100644
                      battery_plan_id=((_battery.get("plan") or {}).get("plan_id")
                                       if battery_cfg["control"] == "styr" and battery_cfg.get("plan") else None),
                      battery_plan_rule=_battery.get("decision_rule")), ha_temps,
-@@ -3731,8 +3777,16 @@ while True:
+@@ -3731,8 +3775,16 @@ while True:
              try:
                  _r1 = lambda v, n=1: round(float(v), n) if v is not None else None
                  _pub = {
@@ -1278,21 +1550,22 @@ index 2d21cf1..98bba26 100644
          strategy["price_fallback"] = price_fallback  # main.py notiserar (deduppat) vid fallback
          dynamic_limit = strategy.get("dynamic_limit")
 diff --git a/smartbox/plan_service.py b/smartbox/plan_service.py
-index bc2c01d..92fb506 100644
+index bc2c01d..1749134 100644
 --- a/smartbox/plan_service.py
 +++ b/smartbox/plan_service.py
-@@ -70,4 +70,14 @@ def compute(conn, now=None):
+@@ -70,4 +70,15 @@ def compute(conn, now=None):
                                     int(ch[0]) if ch and ch[0] else 8, mode_row[0] if mode_row else None,
                                     battery_rows=[tuple(r) for r in bat_rows], currency=cost["currency"], symbol=cost["symbol"],
                                     hot_water=water, heat=show_heat)
 +    if os.getenv("EW_BYN_ADDON") == "1" and show_heat:
 +        import byn_heat, byn_prices
 +        settings = byn_heat.settings(house_config.load_house_config(os.environ["HOUSE_CONFIG_PATH"]))
-+        if settings["strategy"] == "mean":
++        if settings["strategy"] in ("mean","direct"):
 +            windows = byn_prices.plan(conn, now, settings)
 +            brief["items"] = sorted([x for x in brief["items"] if x["kind"] != "heat"] + windows,
 +                                    key=lambda item:item["start"])
-+            brief["headline"] = "Dygnsmedel · grundplan före temperaturgränser"
++            brief["headline"] = ("F730 · kurvsteg efter pris" if settings["strategy"] == "direct"
++                                 else "Dygnsmedel · grundplan före temperaturgränser")
 +            brief["headline_parts"] = [brief["headline"]]
 +            brief["note"] = "Visar prisläget. Rumstemperatur, värmespärr och skydd kan ändra beslutet."
      return {**brief, "solar_days": sun}
@@ -1396,7 +1669,7 @@ index 8779065..dfba0b0 100644
      import sys
      import threading
 diff --git a/webdashboard/app.py b/webdashboard/app.py
-index 2237d9c..4f68739 100644
+index 2237d9c..50b2826 100644
 --- a/webdashboard/app.py
 +++ b/webdashboard/app.py
 @@ -197,7 +197,8 @@ app = FastAPI(title="EnergyWizard Webdashboard")
@@ -1453,7 +1726,7 @@ index 2237d9c..4f68739 100644
  
  
  def _devices_chosen() -> bool:
-@@ -869,7 +886,16 @@ async def shadow_get():
+@@ -869,7 +886,17 @@ async def shadow_get():
          scopes = shadow.scoped_controls(house_config.load_house_config(HOUSE_CONFIG_FILE))
      except Exception:
          scopes = None
@@ -1465,13 +1738,14 @@ index 2237d9c..4f68739 100644
 +        mode = {"active": not state["live"], "forced_by_env": False, "byn": True,
 +                "offset_entity": byn_control.offset_entity(byn_control.configured()),
 +                "heat_switch": heat["allow"] if heat["enabled"] else None,
-+                "heat_offset": heat["offset"], "heat_pending": byn_heat.pending()}
++                "heat_offset": heat["offset"], "heat_pending": byn_heat.pending(),
++                "strategy": heat["strategy"], "steps": [heat[k+"_offset"] for k in ("cheap","normal","dear")]}
 +        scopes = []
 +    return {"ok": True, **mode,
              "scoped_controls": scopes,
              "actions": [{"ts": str(r[0])[:16], "what": r[1], "detail": r[2]} for r in rows]}
  
-@@ -879,6 +905,18 @@ async def shadow_set(request: Request):
+@@ -879,6 +906,18 @@ async def shadow_set(request: Request):
      role, _ = AUTH.session(request)
      if role != "owner":
          return JSONResponse({"error": "Bara ägaren kan slå på eller av skuggläget"}, status_code=403)
@@ -1490,7 +1764,7 @@ index 2237d9c..4f68739 100644
      was_active = bool(ew_settings.get("shadow_mode", False))
      new_active = bool((await request.json()).get("active"))
      ew_settings.update(shadow_mode=new_active or None)
-@@ -897,6 +935,8 @@ _CLOUD_PLANNER_URL = os.environ.get("EW_PLANNER_URL", "").strip().rstrip("/") or
+@@ -897,6 +936,8 @@ _CLOUD_PLANNER_URL = os.environ.get("EW_PLANNER_URL", "").strip().rstrip("/") or
  
  
  def _planner_cloud_status() -> dict:
@@ -1499,7 +1773,7 @@ index 2237d9c..4f68739 100644
      try:
          env_remote = os.environ.get("EW_PLANNER_MODE", "").strip().lower() == "remote"
          saved_tok = bool(ew_settings.get("planner_token"))
-@@ -1002,7 +1042,8 @@ async def price_settings_get():
+@@ -1002,7 +1043,8 @@ async def price_settings_get():
                    "months": f"{w['months'][0]}-{w['months'][1]}" if w["source"] == "egen" else "11-3",
                    "weekdays": w["weekdays"] if w["source"] == "egen" else True}
      return {"ok": True, **c, "power_high": power_high, "source": nordpool.price_source(),
@@ -1509,7 +1783,7 @@ index 2237d9c..4f68739 100644
              "countries": {k: {"name": v["name"], "vat_pct": v["vat_pct"], "currency": v["currency"], "symbol": nordpool.CURRENCY_SYMBOL.get(v["currency"], v["currency"]),
                                 "timezone": v.get("timezone", "Europe/Stockholm"), "areas": v["areas"]}
                            for k, v in nordpool.COUNTRIES.items()},
-@@ -1038,8 +1079,16 @@ async def price_entities():
+@@ -1038,8 +1080,16 @@ async def price_entities():
      except Exception as e:
          return {"ok": False, "error": "Kunde inte läsa Home Assistant", "entities": []}
      out = []
@@ -1526,7 +1800,7 @@ index 2237d9c..4f68739 100644
          if not (e.startswith("sensor.") or e.startswith("event.")) or e.endswith("_next_day_rates"):
              continue
          kind = nordpool.recognize_price_entity(st)
-@@ -1050,13 +1099,17 @@ async def price_entities():
+@@ -1050,13 +1100,17 @@ async def price_entities():
                          "unit": a.get("unit_of_measurement") or "", "points": n})
      selected = ew_settings.get("price_ha_entity") or ""
      auto = False
@@ -1545,7 +1819,7 @@ index 2237d9c..4f68739 100644
              "final": nordpool.price_final_mode(),
              "current_entity": ew_settings.get("price_current_entity") or "",
              "includes_vat": nordpool.prices_include_vat() if nordpool.price_source() == "ha_nordpool" else
-@@ -1479,11 +1532,18 @@ async def sensors_get(request: Request):
+@@ -1479,11 +1533,18 @@ async def sensors_get(request: Request):
              room = bool(_INDOOR_HINT.search(text_)) and not _NOT_ROOM.search(text_) and not _OUTDOOR_HINT.search(text_)
              temps.append({"entity": e, "name": name, "value": val, "suggest_indoor": room and val is not None and 10 <= val <= 30,
                            "suggest_outdoor": bool(_OUTDOOR_HINT.search(text_)) and not _NOT_ROOM.search(text_)})
@@ -1566,7 +1840,7 @@ index 2237d9c..4f68739 100644
  
  
  @app.post("/api/sensors")
-@@ -1511,7 +1571,7 @@ async def sensors_set(request: Request):
+@@ -1511,7 +1572,7 @@ async def sensors_set(request: Request):
              key = f"in_{n}"
          used.add(key)
          s = {"key": key, "entity": e, "label": str(item.get("label") or prev.get("label") or e)[:60]}
@@ -1575,7 +1849,7 @@ index 2237d9c..4f68739 100644
              s["humidity"] = item["humidity"]
          try:
              off = float(str(item.get("offset") or 0).replace(",", "."))
-@@ -1687,15 +1747,25 @@ async def me(request: Request):
+@@ -1687,15 +1748,25 @@ async def me(request: Request):
          return {"role": role, "user": user, "pages": [INSTALLS_PAGE], "mode": "fleet",
                  "default_page": "installationer",
                  "currency": c["currency"], "currency_symbol": c["symbol"]}
@@ -1603,7 +1877,7 @@ index 2237d9c..4f68739 100644
              "version": os.environ.get("APP_VERSION", "").strip() or None,
              "currency": c["currency"], "currency_symbol": c["symbol"]}
  
-@@ -1815,6 +1885,8 @@ async def overview(request: Request):
+@@ -1815,6 +1886,8 @@ async def overview(request: Request):
          "has_heat_pump": _has_heat_pump(),
          "has_indoor_sensor": row.get("indoor_temp") is not None,
          "planner_cloud": _planner_cloud_status(),
@@ -1612,7 +1886,7 @@ index 2237d9c..4f68739 100644
          "sthlm_time": str(row["sthlm_time"]),
          "price_24h": [{"t": r[0].isoformat(), "p": float(r[1])} for r in price_hist],
          "heat_battery": _heat_battery(row),
-@@ -1867,6 +1939,8 @@ def _pump_block(row, duty_today=None):
+@@ -1867,6 +1940,8 @@ def _pump_block(row, duty_today=None):
              "compressor_running": row.get("compressor_running"),
              "compressor_frequency_hz": _n(row.get("compressor_frequency_hz")),
              "compressor_power_w": _n(row.get("compressor_power_w")),
@@ -1621,7 +1895,7 @@ index 2237d9c..4f68739 100644
              "heat_produced_kwh_1h": produced, "electric_used_kwh_1h": used,
              "cop_1h": round(produced / used, 1) if produced is not None and used is not None and used >= 0.05 else None,
              "cop_est": _n(row.get("cop")),
-@@ -2832,6 +2906,11 @@ async def api_curves(day: int = 0):
+@@ -2832,6 +2907,11 @@ async def api_curves(day: int = 0):
      tz = installation_timezone()
      d0 = datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=day)
      d1 = d0 + timedelta(days=1)
@@ -1633,7 +1907,7 @@ index 2237d9c..4f68739 100644
      f = lambda v: round(float(v), 2) if v is not None else None
      hours = {}
      with ENGINE.connect() as c:
-@@ -3485,6 +3564,31 @@ def _build_house_config_yaml(sel: dict) -> str:
+@@ -3485,6 +3565,31 @@ def _build_house_config_yaml(sel: dict) -> str:
              lines.append("    # power_w_invert: true   # om mätaren visar EXPORT som positivt")
          if pm.get("secondary_power_w") and re.fullmatch(r"sensor\.[a-z0-9_]+", str(pm["secondary_power_w"])):
              lines.append(f"  secondary_power_w: {pm['secondary_power_w']}   # annan byggnad - visas, styr inte säkringsskyddet")
@@ -1665,7 +1939,7 @@ index 2237d9c..4f68739 100644
      lines += ["", "fuse:", "  main_fuse_a: 25  # FYLL I - din huvudsäkring i Ampere"]
      heaters = []
      for item in sel.get("heaters") or []:
-@@ -3599,6 +3703,35 @@ def _config_writable() -> bool:
+@@ -3599,6 +3704,35 @@ def _config_writable() -> bool:
      return os.environ.get("HOUSE_CONFIG_WRITABLE") == "1" and os.access(HOUSE_CONFIG_FILE, os.W_OK)
  
  
@@ -1701,7 +1975,7 @@ index 2237d9c..4f68739 100644
  @app.get("/api/house-config-status")
  async def api_house_config_status(request: Request):
      role, _ = AUTH.session(request)
-@@ -3746,7 +3879,7 @@ def _index_html() -> str:
+@@ -3746,7 +3880,7 @@ def _index_html() -> str:
      """index.html med versionsmärkta app.js/style.css/wd2 (?v=innehållets hash). #167: Home Assistant-appen på iOS visade en
      sparad, gammal style.css trots Cache-Control: no-cache - ett nytt filnamn per version hämtas alltid på nytt."""
      import hashlib
@@ -1712,10 +1986,10 @@ index 2237d9c..4f68739 100644
      if _INDEX_CACHE["key"] != key:
 diff --git a/webdashboard/byn_entities.py b/webdashboard/byn_entities.py
 new file mode 100644
-index 0000000..5992020
+index 0000000..8fb20c4
 --- /dev/null
 +++ b/webdashboard/byn_entities.py
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,181 @@
 +"""Local BYN editor for the Home Assistant heat-pump driver."""
 +import hashlib
 +import re
@@ -1829,12 +2103,14 @@ index 0000000..5992020
 +        return True
 +
 +def read_heat(path):
++    import nordpool
 +    cfg, view = _view(Path(path).read_bytes())
 +    rows = ha_states()
 +    s = byn_heat.settings(cfg)
 +    states = {r["entity_id"]: r for r in rows}
 +    now = time.time()
-+    return dict(view, settings=s, catalog=_catalog(rows, heat_time=now), live=byn_control.status()["live"],
++    return dict(view, settings=s, price_entity=nordpool.explicit_price_entity(),
++                catalog=_catalog(rows, heat_time=now), live=byn_control.status()["live"],
 +                saved=bool(cfg["heat_pump"].get("byn")), pending=byn_heat.pending(),
 +                average=byn_heat.average(s, states, now), humidity=byn_heat.humidity(s, states, now))
 +
@@ -2071,7 +2347,7 @@ index 0000000..3de0d2e
 +        if tmp is not None:
 +            tmp.unlink(missing_ok=True)
 diff --git a/webdashboard/static/app.js b/webdashboard/static/app.js
-index bf83410..48e2136 100644
+index bf83410..32f5cd0 100644
 --- a/webdashboard/static/app.js
 +++ b/webdashboard/static/app.js
 @@ -650,6 +650,16 @@ async function renderOversikt() {
@@ -2153,7 +2429,7 @@ index bf83410..48e2136 100644
 +        <h3>Vill du låta BYN styra din F730?</h3>
 +        <p>Du väljer själv när BYN tar över. Kontrollera att bara ett system styr värmepumpen.</p>
 +        <p>BYN får ändra <strong>${esc(target)}</strong>.</p>
-+        <p>EnergyWizard använder sin egen värmeplan och får ändra kurvförskjutningen. Standardintervallet är −5 till +5. BYN styr inte varmvatten eller elpatron.</p>
++        <p>${current.strategy==="direct"?"Valda steg för billigt, normalt och dyrt är "+current.steps.map(bynStep).join(" / ")+".":"Temperaturplanen räknas om till kurvsteg."} BYN styr inte varmvatten eller elpatron.</p>
 +        ${heatSwitch ? `<p>Vid maxgränsen får BYN sänka kurvan till ${esc(current.heat_offset)} och stänga av och återaktivera <strong>${esc(heatSwitch)}</strong>. Kontrollera NIBE:s driftläge och att ingen annan automation styr dessa reglage.</p>` : ""}
 +        <p>Vid omstart eller skuggläge upphör alla kommandon. Senaste förskjutningen och en eventuell värmespärr kan ligga kvar. Kontrollera pumpen.</p>
 +        <div style="display:flex;gap:10px;flex-wrap:wrap">
@@ -2241,9 +2517,12 @@ index bf83410..48e2136 100644
    if (p.forward_temp != null) tile("Framledning", fmt(p.forward_temp, 1, "°C"));
    if (p.return_temp != null) tile("Retur", fmt(p.return_temp, 1, "°C"));
    if (p.cop_1h != null) tile("COP, senaste timmen", fmt(p.cop_1h, 1, ""));
-@@ -3123,6 +3208,8 @@ async function renderVarmepump() {
+@@ -3121,8 +3206,10 @@ async function renderVarmepump() {
+   main.innerHTML = `
+     <div class="card" style="margin-bottom:16px">
        <div style="font-size:1.1rem;font-weight:700">♨️ Värmepump</div>
-       <div class="note" style="margin-top:4px">Ute ${fmt(d.outdoor_temp, 1, "°C")} · Inne ${fmt(d.indoor_temp, 1, "°C")} (mål ${fmt(d.indoor_target, 1, "°C")})</div>
+-      <div class="note" style="margin-top:4px">Ute ${fmt(d.outdoor_temp, 1, "°C")} · Inne ${fmt(d.indoor_temp, 1, "°C")} (mål ${fmt(d.indoor_target, 1, "°C")})</div>
++      <div class="note" style="margin-top:4px">Ute ${fmt(d.outdoor_temp, 1, "°C")} · Inne ${fmt(d.indoor_temp, 1, "°C")} ${d.byn_decision?.strategy==="direct"?"":"(mål "+fmt(d.indoor_target, 1, "°C")+")"}</div>
      </div>
 +    ${bynMeterLink()}
 +    ${PAGES.some(p => p.id === "entiteter") ? '<div id="byn-heat" class="card">Läser värmeregler…</div>' : ""}
@@ -2524,10 +2803,10 @@ index 0000000..bc6f0d7
 +}
 diff --git a/webdashboard/static/byn_heat.js b/webdashboard/static/byn_heat.js
 new file mode 100644
-index 0000000..fe8b61b
+index 0000000..4b4d106
 --- /dev/null
 +++ b/webdashboard/static/byn_heat.js
-@@ -0,0 +1,161 @@
+@@ -0,0 +1,275 @@
 +// Local F730 settings. Selecting a sensor never calls an HA service.
 +async function mountBynHeat(d) {
 +  const box = document.getElementById("byn-heat");
@@ -2540,6 +2819,7 @@ index 0000000..fe8b61b
 +  original.hidden = true;
 +  original.style.display = "none";
 +  if (original.previousElementSibling) original.previousElementSibling.style.display = "none";
++  if(original.previousElementSibling?.previousElementSibling) original.previousElementSibling.previousElementSibling.style.display="none";
 +  const sorted = Object.keys(catalog).sort((a,b)=>catalog[a].name.localeCompare(catalog[b].name, "sv"));
 +  const field = (name,label,value,min,max,step=.5) => `<label>${label}<input required type="number" step="${step}" name="${name}" min="${min}" max="${max}" value="${esc(value)}"></label>`;
 +  function options(key, current) {
@@ -2565,52 +2845,136 @@ index 0000000..fe8b61b
 +  }
 +  const last = d.byn_decision;
 +  const locked = data.live || data.pending;
-+  box.innerHTML = `<h2>Värmeregler</h2>
-+    <div class="bh-status">${data.live?"Aktiv styrning":"Skuggläge"} · ${s.strategy==="mean"?"Dygnsmedel":"EnergyWizard"}
-+      ${last?.status ? `<p>${esc(last.status)}</p>` : ""}
-+      ${data.average!=null ? `<p>Medeltemperatur ${fmt(data.average,2," °C")} · ${s.rooms.length} givare</p>` : ""}
-+      ${data.pending?'<p role="alert">Kontrollera kurvan och Tillåt värme. En spärr kan ligga kvar vid avbrott eller skuggläge.</p>':""}</div>
++  const strategies = [
++    ["direct","F730 · kurvsteg","Välj förskjutning för varje prisnivå."],
++    ["mean","Dygnsmedel","Styr med tre temperaturmål."],
++    ["ew","EnergyWizard","Rangordna dygnets billigaste kvartar."]
++  ];
++  const bands = ["cheap","normal","dear"];
++  const steps = key => `<div class="bh-stepper">
++    <button type="button" data-change="-1" aria-label="Minska · ${bynLevels[key]}">−</button>
++    <output>${bynStep(s[key+"_offset"])}</output>
++    <input type="hidden" name="${key}_offset" value="${s[key+"_offset"]}">
++    <button type="button" data-change="1" aria-label="Öka · ${bynLevels[key]}">+</button>
++  </div>`;
++  const current = catalog[e.curve_offset]?.value;
++  const read = current!=null && Number.isFinite(+current) ? +current : null;
++  box.innerHTML = `<div class="bh-head"><h2>Värmeregler</h2>
++    <span class="bh-badge ${data.live?"live":""}">${data.live?"Aktiv styrning":"Skuggläge"}</span></div>
++    <section class="bh-live">
++      <div class="bh-head"><strong>Kurvförskjutning</strong><a href="#/kurvlabb">Öppna Kurvlabb ↗</a></div>
++      ${bynReadings({...last?.curve, actual:read})}
++      <p class="note">${last ? esc(last.status || last.reason || "") : "Väntar på första beslutet."}
++      ${last?.ts ? " · "+new Date(last.ts*1000).toLocaleTimeString("sv-SE",{hour:"2-digit",minute:"2-digit"}) : ""}</p>
++    </section>
++    <div class="bh-refs"><a href="#/entiteter">${data.price_entity ? esc(data.price_entity) : "Välj priskälla"} ↗</a>
++      <a href="#/entiteter">${esc(e.curve_offset || "Välj kurvförskjutning")} ↗</a></div>
++    ${!data.price_entity?'<p class="note bh-warning">Välj en priskälla under Entiteter för att kunna prisstyra.</p>':""}
++    ${data.pending?'<p role="alert">Kontrollera kurvan och Tillåt värme. En spärr kan ligga kvar vid avbrott eller skuggläge.</p>':""}
 +    ${locked?'<p class="note">Avsluta eventuell spärr och slå på skuggläge innan du ändrar reglerna.</p>':""}
 +    <form><fieldset ${locked?"disabled":""}>
-+    <div class="bh-grid"><label>Prisstrategi<select name="strategy"><option value="ew">EnergyWizard · billigaste kvartarna</option>
-+    <option value="mean" ${s.strategy==="mean"?"selected":""}>Dygnsmedel · tre prisnivåer</option></select></label>
-+    ${field("delta","Avstånd från medel (öre/kWh)",s.delta,1,500,1)}</div>
-+    <div class="bh-grid">${field("cheap","Billigt (°C)",d.temp_cheap,17,25)}
-+    ${field("normal","Normalt (°C)",s.normal,14,26)}${field("dear","Dyrt (°C)",d.temp_expensive,15,24)}</div>
-+    <p class="note" id="bh-strategy"></p>
-+    <h3>Maxtemperatur och återstart</h3>
-+    ${!data.saved?'<p class="note">Förslag för en ny profil. Befintliga regler gäller tills du sparar.</p>':""}
++    <h3 id="bh-title">Hur ska BYN styra?</h3>
++    <div class="bh-methods" role="radiogroup" aria-labelledby="bh-title">
++      ${strategies.map(([key,title,desc])=>`<label class="bh-method">
++        <input type="radio" name="strategy" value="${key}" ${s.strategy===key?"checked":""}>
++        <strong>${title}</strong><small>${desc}</small></label>`).join("")}
++    </div>
++    <div class="bh-grid">
++      <div data-show="direct mean">${field("delta","Avstånd från dygnsmedel (öre/kWh)",s.delta,1,500,1)}</div>
++      <div data-show="direct">${field("interval","Minst mellan prisändringar (min)",s.interval,1,240,1)}</div>
++    </div>
++    <section data-show="direct">
++      <div class="bh-head"><h3>Kurvsteg per prisnivå</h3><span class="note" id="bh-mean"></span></div>
++      <div class="bh-bands">${bands.map(key=>`<div class="bh-band" data-band="${key}" style="--band:${bynColors[key]}">
++        <div><strong>${bynLevels[key]}</strong><small data-range></small></div>${steps(key)}</div>`).join("")}</div>
++      <p class="note">Välj absoluta steg från −5 till +5. Noll ger pumpens grundkurva. Temperaturgränser och värmespärr går före priset.</p>
++      <div class="bh-sim"><div class="bh-head"><strong>Prova ett elpris</strong><button type="button" id="bh-reset">Använd aktuellt pris</button></div>
++        <div class="bh-simrow"><label>Öre/kWh<input name="trial" type="number" step="any" inputmode="decimal"></label>
++          <div id="bh-output" role="status"></div></div>
++        <div class="bh-scale"><i></i><i></i><i></i><b></b></div>
++        <small id="bh-explain"></small>
++      </div>
++    </section>
++    <div class="bh-grid" data-show="mean ew">${field("cheap","Billigt (°C)",d.temp_cheap??22,17,25)}
++    <div data-show="mean">${field("normal","Normalt (°C)",s.normal,14,26)}</div>${field("dear","Dyrt (°C)",d.temp_expensive??20,15,24)}</div>
++    <p class="note" id="bh-strategy" data-show="mean ew"></p>
++    <h3>Inomhustemperatur</h3>
++    ${sensorPicker("rooms","indoor_temp","Rumsgivare för medeltemperatur","Sök rumsgivare",
++      "Alla valda givare väger lika. När inget rum är valt används innegivaren under Entiteter. Värmespärren kräver minst en vald rumsgivare.","°C")}
++    <p class="note" id="bh-room-value"></p>
 +    <div class="bh-grid">${field("maximum","Max inne (°C)",s.maximum,16,30,.1)}
-+    ${field("restart","Återstart (°C)",s.restart,15,29.5,.1)}${field("offset","Kurvförskjutning",s.offset,-10,-1,1)}</div>
++      <div data-latch>${field("restart","Återstart (°C)",s.restart,15,29.5,.1)}</div>
++      <div data-latch>${field("offset","Steg vid maxgräns",s.offset,-10,-1,1)}</div></div>
 +    <label class="bh-toggle"><input name="enabled" type="checkbox" ${s.enabled?"checked":""}> Använd NIBE:s Tillåt värme vid maxgränsen</label>
 +    <div class="bh-status" id="bh-preview"></div>
-+    <p class="note">BYN styr aldrig gradminuter eller kompressorn direkt. Skuggläge visar bara förslag. Vid avbrott kan spärren ligga kvar. Kontrollera NIBE:s driftläge och att bara en styrning är aktiv.</p>
-+    ${sensorPicker("rooms","indoor_temp","Rumsgivare för medeltemperatur","Sök rumsgivare",
-+      "Alla valda givare väger lika. Om ett värde saknas eller är äldre än två timmar startar ingen ny spärr.","°C")}
++    <div data-latch>
 +    <label>Tillåt värme · NIBE 47371<select name="allow">${options("allow",s.allow)}</select></label>
++    <div class="bh-grid">
 +    <label>Gradminuter · avläsning<select name="degree_minutes">${options("degree_minutes",e.degree_minutes)}</select></label>
-+    <label>Kompressorfrekvens · Hz<select name="compressor">${options("compressor",e.compressor)}</select></label>
-+    <p class="note">Kurvförskjutning · ${esc(e.curve_offset||"Välj under Entiteter")} <a href="#/entiteter">Ändra</a></p>
++    <label>Kompressorfrekvens · Hz<select name="compressor">${options("compressor",e.compressor)}</select></label></div>
++    <p class="note">BYN styr aldrig gradminuter eller kompressorn direkt. Vid avbrott kan spärren ligga kvar. Kontrollera NIBE:s driftläge och att bara en styrning är aktiv.</p></div>
 +    <h3>Luftfuktighet</h3>
-+    <p class="note">Välj vilka rum som ska ingå. Du kan visa luftfuktigheten även när kompenseringen är avstängd.</p>
 +    ${sensorPicker("humidity_sensors","humidity","Luftfuktighetsgivare","Sök luftfuktighetsgivare",
-+      "Här visas endast givare med mätklass humidity och enhet % i Home Assistant. Välj givare som mäter inomhusluft.","%")}
++      "Välj givare som mäter inomhusluft. BYN visar medianen av valda värden.","%")}
++    <div data-show="ew mean">
 +    <label class="bh-toggle"><input name="humidity_boost" type="checkbox" ${s.humidity_boost?"checked":""}> Använd fuktkompensering</label>
++    <p class="note">Över 55 % ökar påslaget gradvis till högst +1 °C vid 75 %. Om ett värde saknas eller är äldre än två timmar uteblir påslaget.</p></div>
 +    <div class="bh-status" id="bh-humidity" role="status"></div>
-+    <p class="note">BYN använder medianen. Vid två givare används medelvärdet. Över 55 % ökar påslaget gradvis till högst +1 °C vid 75 %. Om ett värde saknas eller är äldre än två timmar uteblir påslaget.</p>
 +    <div class="bh-footer"><span role="status"></span><button class="icobtn" type="submit">Spara värmeregler</button></div>
 +    </fieldset></form>`;
 +  const form=box.querySelector("form"), f=name=>form.elements.namedItem(name);
 +  const selected=key=>Array.from(form.querySelectorAll(`input[name="${key}"]:checked`),i=>i.value);
 +  const num=name=>Number(f(name).value);
 +  const status=box.querySelector(".bh-footer [role=status]");
++  const sourceMean = Number.isFinite(last?.mean) ? last.mean*100 : null;
++  const fresh = last?.price != null && Number.isFinite(last.price) && last.ts &&
++    Math.floor(last.ts/900)===Math.floor(Date.now()/900000);
++  const reset = box.querySelector("#bh-reset");
++  reset.disabled = !fresh;
++  function resetTrial(){
++    f("trial").value=fresh?Number((last.price*100).toFixed(5)):"";
++  }
++  resetTrial();
++  reset.onclick=()=>{resetTrial();update();};
++  const trial=()=>{
++    const delta = num("delta"), valid = sourceMean!=null && delta>0 && delta<=500;
++    const low=sourceMean-delta, high=sourceMean+delta;
++    const answer=box.querySelector("#bh-output"), price=f("trial").valueAsNumber;
++    const indicator=box.querySelector(".bh-scale b");
++    const level=!valid||!Number.isFinite(price)?null:price<=low+1e-7?"cheap":price>=high-1e-7?"dear":"normal";
++    box.querySelector("#bh-mean").textContent=sourceMean!=null?"Dygnsmedel "+fmt(sourceMean,2," öre/kWh"):"Dygnsmedel saknas";
++    for(const key of bands){
++      const panel=box.querySelector(`[data-band="${key}"]`), step=num(key+"_offset");
++      panel.classList.toggle("is-now",level===key);
++      panel.querySelector("[data-range]").textContent=valid ? {
++        cheap:"≤ "+fmt(low,2," öre"),normal:"Mellan gränserna",dear:"≥ "+fmt(high,2," öre")
++      }[key]:{cheap:"Under gränsen",normal:"Mellan gränserna",dear:"Över gränsen"}[key];
++      panel.querySelector("output").textContent=bynStep(step);
++      for(const b of panel.querySelectorAll("button")) b.disabled=Math.abs(step+Number(b.dataset.change))>5;
++    }
++    indicator.hidden=!level;
++    if(level) indicator.style.left=Math.max(1,Math.min(99,50+100*(price-sourceMean)/(6*delta)))+"%";
++    answer.textContent=level?bynLevels[level]+" · "+bynStep(num(level+"_offset"))+" steg":valid?"Ange ett pris":"Väntar på prisgränser";
++    box.querySelector("#bh-explain").textContent=sourceMean==null?
++      "Förhandsvisningen behöver dygnsmedlet från din lokala priskälla.":
++      "Visar prisförslaget före väntetid och skydd. Testpriset sparas aldrig.";
++  };
 +  const update=()=>{
-+    status.textContent="";
-+    const mean=f("strategy").value==="mean";
-+    f("normal").disabled=f("delta").disabled=!mean;
-+    box.querySelector("#bh-strategy").textContent=mean ?
-+      `Billigt från ${num("delta")} öre under dygnsmedlet. Dyrt från ${num("delta")} öre över. Normalt däremellan och som reserv om pris saknas.` :
-+      "EnergyWizard rangordnar kvartar och behåller föregående läge i gråzonen. Normaltemperaturen används bara med dygnsmedel.";
++    const strategy=f("strategy").value, direct=strategy==="direct";
++    status.textContent=locked?"Ändringar är låsta":"";
++    const feedback=document.getElementById("hfseg")?.closest(".card");
++    if(feedback) feedback.style.display=direct?"none":"";
++    for(const el of box.querySelectorAll("[data-show]")) el.hidden=!el.dataset.show.split(" ").includes(strategy);
++    for(const el of box.querySelectorAll("[data-latch]")) el.hidden=!f("enabled").checked;
++    for(const input of box.querySelectorAll('input[type="number"]')) input.disabled=!!input.closest("[hidden]");
++    if(direct) trial();
++    box.querySelector("#bh-strategy").textContent=strategy==="mean" ?
++      `Billigt från ${num("delta")} öre under dygnsmedlet. Dyrt från ${num("delta")} öre över. Normalt däremellan. Saknas pris pausas prisändringar.` :
++      "EnergyWizard rangordnar kvartar och behåller föregående läge i gråzonen. Temperaturmålet räknas om till kurvsteg.";
++    const temps=selected("rooms").map(id=>catalog[id]?.fields.includes("indoor_temp")?catalog[id].value:null);
++    box.querySelector("#bh-room-value").textContent=!temps.length?"Innegivaren under Entiteter används.":
++      temps.every(Number.isFinite)?"Medeltemperatur "+fmt(temps.reduce((a,b)=>a+b,0)/temps.length,2," °C"):
++      "Kontrollera valda rum. Minst en givare saknar aktuellt värde.";
 +    box.querySelector("#bh-preview").textContent=f("enabled").checked ?
 +      `Vid ${num("maximum")} °C sänks kurvan till ${num("offset")}. När gradminuterna är minst 0 och kompressorn står på 0 Hz spärras husvärmen. Vid ${num("restart")} °C återställs kurvan och värme tillåts igen.` :
 +      "EnergyWizards vanliga överhettningsskydd gäller. BYN ändrar inte Tillåt värme.";
@@ -2628,7 +2992,7 @@ index 0000000..fe8b61b
 +      values.sort((a,b)=>a-b);
 +      const mid=Math.floor(values.length/2);
 +      const rh=values.length%2?values[mid]:(values[mid-1]+values[mid])/2;
-+      preview.textContent="Luftfuktighet "+fmt(rh,1," %")+" · "+(f("humidity_boost").checked?
++      preview.textContent="Luftfuktighet "+fmt(rh,1," %")+" · "+(direct?"Visning utan påslag":f("humidity_boost").checked?
 +        "Kompensering på":"Kompensering av");
 +    }
 +  };
@@ -2637,6 +3001,11 @@ index 0000000..fe8b61b
 +    for (const row of picker.querySelectorAll(".bh-list label")) row.hidden=!row.textContent.toLowerCase().includes(q);
 +    picker.querySelector("[data-empty]").hidden=!!picker.querySelector(".bh-list label:not([hidden])");
 +  };
++  for(const button of box.querySelectorAll("[data-change]")) button.onclick=()=>{
++    const name=button.closest("[data-band]").dataset.band+"_offset";
++    f(name).value=Math.min(5,Math.max(-5,num(name)+Number(button.dataset.change)));
++    update();
++  };
 +  form.oninput=update;
 +  f("enabled").onchange=()=>{if(f("enabled").checked&&!selected("rooms").length) box.querySelector("#bh-rooms").open=true;};
 +  f("humidity_boost").onchange=()=>{if(f("humidity_boost").checked&&!selected("humidity_sensors").length) box.querySelector("#bh-humidity_sensors").open=true;};
@@ -2644,15 +3013,24 @@ index 0000000..fe8b61b
 +  form.onsubmit=async ev=>{
 +    ev.preventDefault();
 +    if (locked) return;
-+    if (num("restart")>=num("maximum")) { status.textContent="Återstart ska vara lägre än maxgränsen.";return; }
-+    if (f("humidity_boost").checked&&!selected("humidity_sensors").length) {
++    const direct=f("strategy").value==="direct";
++    if (direct && (num("cheap_offset")<num("normal_offset") || num("dear_offset")>num("normal_offset"))) {
++      status.textContent="Välj steg i fallande ordning från billigt till dyrt.";return;
++    }
++    if (f("enabled").checked && !selected("rooms").length) {
++      box.querySelector("#bh-rooms").open=true;
++      status.textContent="Välj minst en rumsgivare för värmespärren.";return;
++    }
++    if (f("enabled").checked && num("restart")>=num("maximum")) { status.textContent="Återstart ska vara lägre än maxgränsen.";return; }
++    if (!direct && f("humidity_boost").checked&&!selected("humidity_sensors").length) {
 +      box.querySelector("#bh-humidity_sensors").open=true;
 +      status.textContent="Välj en luftfuktighetsgivare eller stäng av fuktkompenseringen.";return;
 +    }
 +    const settings={strategy:f("strategy").value, delta:num("delta"), normal:num("normal"), maximum:num("maximum"),
-+      restart:num("restart"), offset:num("offset"), enabled:f("enabled").checked, allow:f("allow").value, rooms:selected("rooms"),
-+      humidity_sensors:selected("humidity_sensors"), humidity_boost:f("humidity_boost").checked};
-+    const submit=form.querySelector("button");
++      cheap_offset:num("cheap_offset"), normal_offset:num("normal_offset"), dear_offset:num("dear_offset"), interval:num("interval"),
++      restart:f("enabled").checked?num("restart"):Math.min(s.restart,num("maximum")-.5), offset:num("offset"), enabled:f("enabled").checked, allow:f("allow").value, rooms:selected("rooms"),
++      humidity_sensors:selected("humidity_sensors"), humidity_boost:f("humidity_boost").checked && !!selected("humidity_sensors").length};
++    const submit=form.querySelector('button[type="submit"]');
 +    submit.disabled=true;
 +    try {
 +      await postJSON("api/byn/heat",{revision:data.revision,settings,targets:{cheap:num("cheap"),dear:num("dear")},
@@ -2661,6 +3039,17 @@ index 0000000..fe8b61b
 +      if (box.isConnected) renderVarmepump();
 +    } catch (e) { status.textContent=e.message;submit.disabled=false; }
 +  };
++}
++
++function bynStep(n) { return Number.isFinite(n) ? (n>0?"+":"")+String(n).replace("-","−") : "–"; }
++function bynReadings(c={}) {
++  const match=c.confirmed!=null && c.actual===c.confirmed;
++  return `<div class="bh-readings">
++    <div>Önskat<b>${bynStep(c.wanted)}</b></div>
++    <div>Skickat<b>${bynStep(c.sent)}</b></div>
++    <div>Återläst<b>${bynStep(c.actual)}</b></div>
++    <div>Bekräftat<b class="${match?"bh-ok":""}">${match?bynStep(c.confirmed):"–"}</b></div>
++  </div>`;
 +}
 +
 +const bynLevels = {cheap:"Billigt", normal:"Normalt", dear:"Dyrt", missing:"Pris saknas"};
@@ -2675,26 +3064,30 @@ index 0000000..fe8b61b
 +    else segments.push({level:h.level,n:1,start:h.t.slice(11)});
 +  }
 +  const summary=segments.map((x,i)=>x.level==="cheap"?x.start+"–"+(segments[i+1]?.start||"24:00"):null).filter(Boolean);
-+  return `<div class="bq-summary"><b>${v.original?"EnergyWizard":"Dygnsmedel"} · 15 min</b>
++  return `<div class="bq-summary"><b>${v.direct?"F730 · kurvsteg":v.original?"EnergyWizard":"Dygnsmedel"} · 15 min</b>
 +    <span>Medel ${price(v.mean)}</span><span>Billigt ≤ ${price(v.low)}</span><span>Dyrt ≥ ${price(v.high)}</span></div>
 +    <div class="bq-strip" aria-hidden="true">${segments.map(x=>`<i style="flex:${x.n};background:${bynColors[x.level]}"></i>`).join("")}</div>
 +    <div class="bq-summary">${Object.keys(bynColors).map(k=>`<span><i style="background:${bynColors[k]}"></i>${bynLevelText(k,v.original)}</span>`).join("")}</div>
 +    <p class="note">${summary.length ? "Billiga perioder · "+summary.join(", ") : "Inga bekräftade lågprisperioder."}</p>
-+    <p class="note">Peka på eller tryck på en kvart för att se beslutet. Önskat mål visar prisplanen. Beräknat mål visar sista beslutet efter skydd. Vid värmespärr visas förklaringen i stället för en temperatur.</p>
++    <div class="bq-summary"><span><i style="background:#a78bfa"></i>Önskat steg</span><span><i style="background:#38bdf8"></i>Återläst steg</span><span><i style="background:#ee6574;transform:rotate(45deg)"></i>Skickat steg</span></div>
++    <p class="note">Välj en kvart för att se beslutet. Skickat gäller den valda kvarten. Bekräftat kräver att Home Assistant har läst tillbaka samma värde som BYN skickade.</p>
++    <div class="bh-head"><label for="bq-time">Vald kvart</label><select id="bq-time">${c.hours.map((h,i)=>`<option value="${i}">${esc(h.t.slice(11))} · ${bynLevelText(h.level,v.original)}</option>`).join("")}</select></div>
 +    <div id="bq-detail" role="status"></div>`;
 +}
 +function bynQuarterText(h,v) {
 +  const t=x=>fmt(x,1," °C");
 +  return `<b>${esc(h.t.slice(11))} · ${bynLevelText(h.level,h.strategy?h.strategy==="ew":v.original)}</b> · ${fmt(h.price,3," kr/kWh")}
-+    <br>Önskat ${t(h.requested)} · Beräknat ${t(h.target)} · Inne ${t(h.indoor)}
++    ${h.curve?.plan!=null?" · Prisplan "+bynStep(h.curve.plan)+" steg":""}
++    ${h.curve?bynReadings(h.curve):""}
++    ${(h.strategy?h.strategy==="direct":v.direct)?"":"<br>Önskat "+t(h.requested)+" · Beräknat "+t(h.target)+" · "}Inne ${t(h.indoor)}
 +    <br>${h.ts?(h.live?"Aktiv styrning · ":"Skuggläge · "):""}${esc(h.reason || (h.future?"Prisplan. Beslut tas när kvarten börjar.":"Ingen sparad motivering för kvarten."))}`;
 +}
 diff --git a/webdashboard/static/byn_meters.css b/webdashboard/static/byn_meters.css
 new file mode 100644
-index 0000000..001f13a
+index 0000000..334cb51
 --- /dev/null
 +++ b/webdashboard/static/byn_meters.css
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,141 @@
 +.byn-meter-link { margin:10px 0 12px; text-decoration:none; font-weight:650; }
 +#byn-meters { max-width:860px; margin:0 auto 48px; display:grid; gap:16px; }
 +#byn-meters > *, #byn-meters .bm-label { min-width:0; }
@@ -2771,6 +3164,71 @@ index 0000000..001f13a
 +.bq-summary i {display:inline-block;width:10px;height:10px;border-radius:3px;margin-right:6px}
 +.bq-strip {display:flex;overflow:hidden;height:10px;border-radius:5px}
 +#bq-detail {font-size:.92rem;min-height:4.7em}
++#byn-heat [hidden] {display:none!important}
++#byn-heat {container-type:inline-size}
++.bh-head,.bh-refs {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
++.bh-head h2,#byn-heat .bh-head h3 {margin:0}
++#byn-heat section[data-show] {margin-top:22px}
++#byn-heat a,#byn-heat #bh-reset {color:var(--acc2);text-decoration:none;font-size:.88rem}
++#byn-heat a:hover,#byn-heat #bh-reset:hover {text-decoration:underline}
++.bh-refs {justify-content:flex-start;gap:6px 20px;overflow-wrap:anywhere}
++.bh-badge {font-weight:650;font-size:.8rem;color:var(--acc2);background:color-mix(in srgb,currentColor 10%,transparent);padding:5px 12px;border-radius:20px}
++.bh-badge.live,.bh-ok {color:var(--acc)}
++#byn-heat .bh-warning {color:var(--warn)}
++.bh-live,.bh-sim {margin:12px 0;padding:16px;background:color-mix(in srgb,var(--acc2) 5%,transparent);border:1px solid var(--line);border-radius:14px}
++.bh-readings {display:grid;grid-template-columns:repeat(4,1fr);margin:12px 0 6px;font-size:.83em;color:var(--mut);text-align:center}
++.bh-readings div+div {border-left:1px solid var(--line)}
++.bh-readings b {display:block;font-weight:700;font-size:1.4rem;line-height:1.35;font-variant-numeric:tabular-nums;color:var(--txt)}
++.bh-readings b.bh-ok {color:var(--acc)}
++#byn-heat .bh-live p {margin:8px 0 0}
++.bh-methods,.bh-bands {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:12px 0}
++#byn-heat .bh-method,.bh-band {background:color-mix(in srgb,var(--card2) 60%,transparent);border:1px solid var(--line);padding:14px;border-radius:13px;transition:background .16s,border-color .16s}
++#byn-heat .bh-method {margin:0;cursor:pointer;grid-template-columns:auto 1fr;align-content:start;align-items:center;column-gap:9px}
++#byn-heat .bh-method:has(:checked) {background:color-mix(in srgb,var(--acc) 9%,transparent);border-color:var(--acc)}
++#byn-heat .bh-method:hover {border-color:var(--acc2)}
++#byn-heat .bh-method input[type=radio] {appearance:auto;accent-color:var(--acc);padding:0;width:17px;height:17px;margin:0}
++#byn-heat .bh-method small {grid-column:2;font-size:.86rem;color:var(--mut);opacity:1}
++.bh-band strong::before {content:"";display:inline-block;background:var(--band);width:9px;height:9px;border-radius:50%;margin-right:8px}
++.bh-band.is-now {border-color:var(--band);background:color-mix(in srgb,var(--band) 8%,transparent)}
++.bh-band small {margin-top:4px}
++.bh-stepper {display:flex;align-items:center;justify-content:space-between;gap:4px;margin-top:12px}
++.bh-stepper output {font-size:1.55rem;font-weight:700;font-variant-numeric:tabular-nums}
++.bh-stepper button,#bh-reset,#bq-time {border:1px solid var(--line);background:var(--card2);border-radius:10px;color:var(--txt);cursor:pointer;font:inherit}
++.bh-stepper button {width:42px;height:42px;font-size:1.4rem}
++.bh-stepper button:hover:not(:disabled) {border-color:var(--band)}
++#bh-reset {border:none;padding:4px 0;background:none}
++#bq-time {padding:8px 12px;max-width:100%}
++#bq-time option {background:var(--bg)}
++#byn-heat button:disabled {opacity:.5;cursor:default}
++.bh-simrow {display:flex;align-items:center;flex-wrap:wrap;gap:8px 18px}
++#byn-heat .bh-simrow label {display:flex;flex-direction:row-reverse;align-items:center;margin:8px 0;color:var(--mut)}
++#byn-heat .bh-simrow input {width:118px}
++#bh-output {font-size:1.15rem;font-weight:700}
++.bh-scale {display:flex;gap:3px;position:relative;margin:10px 0 14px}
++.bh-scale i {flex:1;background:#16b886;height:6px;border-radius:3px}
++.bh-scale i+i {background:#e7b13d}
++.bh-scale i:last-of-type {background:#ee6574}
++.bh-scale b {position:absolute;width:14px;height:14px;top:-4px;transform:translateX(-50%);border-radius:50%;background:var(--txt);border:2px solid var(--bg)}
++#byn-heat .bh-footer {margin:15px 0 0;padding-top:14px;border-top:1px solid var(--line)}
++.bh-footer [role=status] {color:var(--warn);flex:1 1 200px}
++.bh-footer [role=status]:empty {display:none}
++@container (max-width: 615px) {
++  .bh-methods,.bh-bands {grid-template-columns:1fr;gap:8px}
++  .bh-band {display:flex;align-items:center;gap:12px;justify-content:space-between;padding:10px 12px}
++  #byn-heat .bh-method {padding:10px 12px;row-gap:2px}
++  .bh-stepper {margin:0;min-width:132px}
++  #byn-heat .bh-footer .icobtn {width:100%}
++  .bh-live,.bh-sim {padding:12px}
++  .bh-readings {font-size:.74rem}
++}
++@container (max-width: 345px) {
++  .bh-readings {grid-template-columns:repeat(2,1fr);row-gap:10px}
++  .bh-readings div:nth-child(3) {border-left:0}
++  .bh-band {flex-wrap:wrap}
++}
++@media (max-width:480px) {
++  #bq-detail .bh-readings {grid-template-columns:repeat(2,1fr)}
++}
 diff --git a/webdashboard/static/byn_meters.js b/webdashboard/static/byn_meters.js
 new file mode 100644
 index 0000000..db70236
@@ -2945,7 +3403,7 @@ index 185d65c..f8c1d0a 100644
  <script src="static/wd2/wd2.js"></script>
  </body>
 diff --git a/webdashboard/static/wd2/wd2.js b/webdashboard/static/wd2/wd2.js
-index 26bc251..9cc415d 100644
+index 26bc251..f8b7b0d 100644
 --- a/webdashboard/static/wd2/wd2.js
 +++ b/webdashboard/static/wd2/wd2.js
 @@ -34,7 +34,7 @@
@@ -2966,35 +3424,41 @@ index 26bc251..9cc415d 100644
      { id: "analys", name: "Analys", icon: "chart", ids: ["kurvlabb", "ekonomi", "elforbrukning", "prognos", "historik"] },
      { id: "mer", name: "Mer", icon: "more", ids: [] },
    ];
-@@ -174,10 +174,13 @@
+@@ -174,11 +174,15 @@
      if (!d || !d.ok || currentPage !== "oversikt") return;
      updateHeaderTemps(d);
      const unit = typeof moneyUnit === "function" ? moneyUnit() : "kr";
 -    const mode = d.mode === "CHEAP" ? ["cheap", "Billig el nu – huset laddar värme och elbil"] : d.mode === "EXPENSIVE" ? ["exp", "Dyr el nu – huset drar ner och använder lagrad värme"] : ["", "Normal drift"];
 +    const bh = d.byn_decision;
 +    const mode = bh ? [bh.level==="cheap"?"cheap":bh.level==="dear"?"exp":"",
-+      bynLevelText(bh.level,bh.strategy==="ew") + " · " + (bh.held?"värmereglering pausad":"önskat " + N(bh.requested,1) + " °C")] : d.mode === "CHEAP" ? ["cheap", "Billig el nu – huset laddar värme och elbil"] : d.mode === "EXPENSIVE" ? ["exp", "Dyr el nu – huset drar ner och använder lagrad värme"] : ["", "Normal drift"];
++      bynLevelText(bh.level,bh.strategy==="ew") + " · " + (bh.strategy==="direct"?"F730 · "+(bh.live?"aktiv styrning":"skuggläge"):bh.held?"värmereglering pausad":"önskat " + N(bh.requested,1) + " °C")] : d.mode === "CHEAP" ? ["cheap", "Billig el nu – huset laddar värme och elbil"] : d.mode === "EXPENSIVE" ? ["exp", "Dyr el nu – huset drar ner och använder lagrad värme"] : ["", "Normal drift"];
      const items = Array.isArray(d.decision_items) ? d.decision_items : [];
      const head = `<div class="card w2-status"><span class="w2-dot ${mode[0]}"></span><div style="min-width:0">
        <h1>${E(mode[1])}</h1>
+-      <div class="sub w2-sub-chips"><span>Spotpris ${N(d.price, 2)} ${unit}/kWh</span>${d.indoor_temp != null ? `<span>Inne ${N(d.indoor_temp, 1)} °C (mål ${N(d.indoor_target, 1)})</span>` : ""}${d.outdoor_temp != null ? `<span>Ute ${N(d.outdoor_temp, 1)} °C</span>` : ""}</div>
 +      ${bh?.status ? `<div class="note">${E(bh.status)}</div>` : ""}
-       <div class="sub w2-sub-chips"><span>Spotpris ${N(d.price, 2)} ${unit}/kWh</span>${d.indoor_temp != null ? `<span>Inne ${N(d.indoor_temp, 1)} °C (mål ${N(d.indoor_target, 1)})</span>` : ""}${d.outdoor_temp != null ? `<span>Ute ${N(d.outdoor_temp, 1)} °C</span>` : ""}</div>
++      ${bh?.curve ? bynReadings(bh.curve) : ""}
++      <div class="sub w2-sub-chips"><span>Spotpris ${bh && bh.price==null?"saknas":N(bh?bh.price:d.price, 2)+" "+unit+"/kWh"}</span>${d.indoor_temp != null ? `<span>Inne ${N(d.indoor_temp, 1)} °C ${bh?.strategy==="direct"?"":"(mål "+N(d.indoor_target, 1)+")"}</span>` : ""}${d.outdoor_temp != null ? `<span>Ute ${N(d.outdoor_temp, 1)} °C</span>` : ""}</div>
        ${d.decision || items.length ? `<details class="w2-why"><summary>Visa motorns motivering</summary><div class="body">${d.decision ? (typeof decisionHeadlineHtml === "function" ? decisionHeadlineHtml(d.decision) : E(d.decision)) : ""}${items.length ? `<ul>${items.map((i) => `<li>${E(typeof i === "string" ? i : i.text || i.title || JSON.stringify(i))}</li>`).join("")}</ul>` : ""}</div></details>` : ""}
      </div></div>`;
-@@ -374,38 +377,57 @@
+     const card = dh.closest(".card");
+@@ -374,62 +378,98 @@
      } catch (e) { main.innerHTML = `<div class="placeholder">${E(e.message)}</div>`; return; }
      if (currentPage !== "kurvlabb") return;
      const hrs = c.hours || [];
 +    if (c.byn) {
 +      KL.target[0]="Beräknat mål";
 +      KL.requested=["Önskat mål","#e99655"];
++      KL.steps=["Kurvsteg","#a78bfa"];
++      if (klOn.steps==null) klOn.steps=true;
 +      if (klOn.requested==null) klOn.requested=true;
 +    }
      const dayName = klDay === 0 ? "Idag" : klDay === -1 ? "Igår" : klDay === 1 ? "Imorgon" : c.date;
      main.innerHTML = `
        <div class="kl-head"><div><div style="font-size:1.25rem;font-weight:750">Kurvlabb</div><div class="note">Elpris, inomhustemperatur och styrningens börvärde i samma bild – så syns varför huset gör som det gör.</div></div>
          <div class="kl-days">${[["‹", Math.max(-7, klDay - 1)], ["Igår", -1], ["Idag", 0], ["Imorgon", 1], ["›", Math.min(1, klDay + 1)]].map(([l, v]) => `<button data-d="${v}" class="${l.length > 1 && v === klDay ? "on" : ""}">${l}</button>`).join("")}</div></div>
-       <div class="card"><div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">${Object.entries(KL).map(([k, [n, col]]) => `<button class="kl-tog ${klOn[k] ? "on" : ""}" data-k="${k}"><i style="background:${col}"></i>${n}</button>`).join("")}</div>
+-      <div class="card"><div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">${Object.entries(KL).map(([k, [n, col]]) => `<button class="kl-tog ${klOn[k] ? "on" : ""}" data-k="${k}"><i style="background:${col}"></i>${n}</button>`).join("")}</div>
++      <div class="card"><div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px">${Object.entries(KL).filter(([k])=>!c.byn?.direct||!["requested","target"].includes(k)).map(([k, [n, col]]) => `<button class="kl-tog ${klOn[k] ? "on" : ""}" data-k="${k}"><i style="background:${col}"></i>${n}</button>`).join("")}</div>
          <div class="note" style="margin-bottom:4px">${E(dayName)} · ${E(c.date)}</div>
 +        ${c.byn ? bynQuarterInfo(c) : ""}
          ${hrs.length ? `<div id="klchart" class="kl-chart"></div>` : `<div class="placeholder">Ingen data för den dagen.</div>`}</div>
@@ -3003,6 +3467,12 @@ index 26bc251..9cc415d 100644
      main.querySelectorAll(".kl-tog").forEach((b) => (b.onclick = () => { klOn[b.dataset.k] = !klOn[b.dataset.k]; renderKurvlabb(); }));
 -    if (hrs.length && window.echarts) drawCurves(hrs);
 -    $("klgrid").innerHTML = insightCard(hrs) + loadCard(cons) + strategyCard(cons, cap) + deviceTable(jour);
++    if (hrs.length && c.byn) {
++      const sel=$("bq-time");
++      sel.value=String(hrs.indexOf(hrs.findLast(h=>h.ts) || hrs.find(h=>h.price!=null) || hrs[0]));
++      sel.onchange=()=>$("bq-detail").innerHTML=bynQuarterText(hrs[+sel.value],c.byn);
++      sel.onchange();
++    }
 +    if (hrs.length && window.echarts) drawCurves(hrs,c.byn);
 +    $("klgrid").innerHTML = insightCard(hrs,c.byn) + loadCard(cons) + strategyCard(cons, cap) + deviceTable(jour);
    }
@@ -3018,8 +3488,16 @@ index 26bc251..9cc415d 100644
      if (klOn.price) ser.push({ name: "Elpris", type: "line", step: "end", yAxisIndex: 1, data: hrs.map((h) => h.price), symbol: "none", lineStyle: { color: KL.price[1], width: 2 }, areaStyle: { color: "rgba(251,191,36,.10)" } });
      if (klOn.indoor) ser.push({ name: "Rumstemp", type: "line", smooth: true, data: hrs.map((h) => h.indoor), symbol: "none", lineStyle: { color: KL.indoor[1], width: 2.5 } });
 -    if (klOn.target) ser.push({ name: "Börvärde", type: "line", step: "end", data: hrs.map((h) => h.target), symbol: "none", lineStyle: { color: KL.target[1], width: 2, type: "dashed" } });
-+    if (byn && klOn.requested) ser.push({name:"Önskat mål",type:"line",step:"end",data:hrs.map(h=>h.requested),symbol:"none",lineStyle:{color:KL.requested[1],width:2}});
-+    if (klOn.target) ser.push({ name: KL.target[0], type: "line", step: "end", data: hrs.map((h) => h.target), symbol: "none", lineStyle: { color: KL.target[1], width: 2, type: "dashed" } });
++    if (byn && !byn.direct && klOn.requested) ser.push({name:"Önskat mål",type:"line",step:"end",data:hrs.map(h=>h.requested),symbol:"none",lineStyle:{color:KL.requested[1],width:2}});
++    if (!byn?.direct && klOn.target) ser.push({ name: KL.target[0], type: "line", step: "end", data: hrs.map((h) => h.target), symbol: "none", lineStyle: { color: KL.target[1], width: 2, type: "dashed" } });
++    if (byn && klOn.steps) {
++      for (const [k,name,col] of [["wanted","Önskat","#a78bfa"],["actual","Återläst","#38bdf8"],["sent","Skickat","#ee6574"]]) {
++        ser.push({name,type:k==="sent"?"scatter":"line",step:"end",yAxisIndex:2,
++          data:hrs.map(h=>h.curve?.[k]??(k==="wanted"&&!h.ts?h.curve?.plan:null)),
++          symbol:k==="sent"?"diamond":"circle",symbolSize:k==="sent"?9:3,itemStyle:{color:col},
++          lineStyle:{color:col,width:2,type:k==="wanted"?"dashed":"solid"}});
++      }
++    }
      if (klOn.outdoor) {
        ser.push({ name: "Utetemp", type: "line", smooth: true, data: hrs.map((h) => h.outdoor), symbol: "none", lineStyle: { color: KL.outdoor[1], width: 2 } });
        if (hrs.some((h) => h.outdoor_forecast != null && h.outdoor == null)) ser.push({ name: "Utetemp (prognos)", type: "line", smooth: true, data: hrs.map((h) => (h.outdoor == null ? h.outdoor_forecast : null)), symbol: "none", lineStyle: { color: KL.outdoor[1], width: 2, type: "dotted" } });
@@ -3028,25 +3506,27 @@ index 26bc251..9cc415d 100644
 +    if (byn && ser.length) {
 +      ser[0].markArea={silent:true,data:hrs.map((h,i)=>[
 +        {xAxis:i,itemStyle:{color:bynColors[h.level],opacity:.105}}, {xAxis:i+1}])};
-+      const current = hrs.findLast(h=>h.ts) || hrs.find(h=>h.price!=null) || hrs[0];
-+      $("bq-detail").innerHTML=bynQuarterText(current,byn);
 +    }
      klChart = echarts.init(el, null, { renderer: "svg" });
      klChart.setOption({
 -      grid: { left: 40, right: 48, top: 14, bottom: 28 }, tooltip: { trigger: "axis" },
 -      xAxis: { type: "category", data: xs, axisLabel: { color: mut, interval: 2 }, axisLine: { lineStyle: { color: line } } },
-+      grid: { left: 40, right: 48, top: 24, bottom: 28 }, tooltip: { trigger: "axis", confine:true,
++      grid: { left: byn && klOn.steps ? 68 : 40, right: 48, top: 30, bottom: 28 }, tooltip: { trigger: "axis", confine:true,
 +        ...(byn ? {extraCssText:"max-width:min(330px,74vw);white-space:normal", formatter:ps=>{
 +          if (!ps.length) return "";
 +          const h=hrs[ps[0].dataIndex], html=bynQuarterText(h,byn);
++          if ($("bq-time")) $("bq-time").value=String(ps[0].dataIndex);
 +          if ($("bq-detail")) $("bq-detail").innerHTML=html;
 +          return html+(h.outdoor!=null?"<br>Ute "+N(h.outdoor,1)+" °C":"");
 +        }} : {}) },
 +      xAxis: { type: "category", data: xs, axisLabel: { color: mut, interval: byn ? (el.clientWidth<500?23:11) : 2 }, axisLine: { lineStyle: { color: line } } },
        yAxis: [{ type: "value", name: "°C", scale: true, nameTextStyle: { color: mut }, axisLabel: { color: mut }, splitLine: { lineStyle: { color: line } } },
-               { type: "value", name: "kr/kWh", nameTextStyle: { color: mut }, axisLabel: { color: mut }, splitLine: { show: false } }],
+-              { type: "value", name: "kr/kWh", nameTextStyle: { color: mut }, axisLabel: { color: mut }, splitLine: { show: false } }],
++              { type: "value", name: "kr/kWh", nameTextStyle: { color: mut }, axisLabel: { color: mut }, splitLine: { show: false } },
++              { type:"value",show:!!byn && !!klOn.steps, name:"Steg",position:"left",offset:34,minInterval:1,
++                nameTextStyle:{color:"#a78bfa"},axisLabel:{color:"#a78bfa"},splitLine:{show:false} }],
        series: ser,
-@@ -413,23 +435,23 @@
+     });
      new ResizeObserver(() => klChart && klChart.resize()).observe(el);
    }
  

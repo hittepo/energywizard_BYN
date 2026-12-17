@@ -41,7 +41,9 @@ def package():
             info.size = len(data)
             tar.addfile(info, io.BytesIO(data))
     (HERE / "source.tar.gz").write_bytes(gzip.compress(archive.getvalue(), mtime=0))
-    target = ROOT.parent / "EnergyWizard-BYN-F730.zip"
+    import re
+    version = re.search(r'^version: "([0-9.]+)"', (HERE / "config.yaml").read_text(encoding="utf-8"), re.M)[1]
+    target = ROOT.parent / f"EnergyWizard-BYN-F730-{version}.zip"
     with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as out:
         for name in ("config.yaml", "Dockerfile", "run.sh", "byn_profile.py", "runtime_byn.py",
                      "requirements.txt", "source.tar.gz", "runtime.patch", "DOCS.md", "README.md",

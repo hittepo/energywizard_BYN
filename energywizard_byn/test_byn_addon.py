@@ -886,3 +886,139 @@ def test_byn_long_idle_offset_is_still_restorable(heat):
     states["sensor.a"]["state"]="unavailable"
     tick()
     assert calls[-1]==("offset",-2)
+
+@pytest.fixture
+def curve(heat, tmp_path, monkeypatch):
+    import byn_curve as curve
+    import byn_control as bc
+    bh,s,house,states,t=heat
+    s.update(strategy="direct",enabled=False)
+    states["sensor.b"]["state"]="22"
+    states[TARGET]["state"]="0"
+    monkeypatch.setattr(curve,"LIVE",tmp_path/"curve.json")
+    monkeypatch.setattr(curve,"PREVIEW",tmp_path/"demo.json")
+    monkeypatch.setattr(bh,"snapshot",lambda:states)
+    monkeypatch.setattr(homeassistant,"last_update_ok",True)
+    monkeypatch.setattr(shadow,"record",lambda *a:None)
+    mode=dict(live=True,entity=TARGET,revision="test",binding=bc._binding(house))
+    monkeypatch.setattr(bc,"status",lambda:mode)
+    driver=house_config.build_heat_pump_driver(house)
+    writes=[]
+    def send(e,v):
+        assert bc.in_driver_call() and e==TARGET
+        writes.append(v)
+        states[TARGET]["state"]=str(v)
+        return True
+    monkeypatch.setattr(homeassistant,"set_number_once",send)
+    def run(level,dt=0,price=1,guard=None,chosen=23):
+        info=dict(level=level,price=price,strategy=s["strategy"])
+        held,note=curve.tick(house,mode,info,dict(byn_guard=guard),driver,chosen,"auto",states,t+dt)
+        return info["curve"],held,note
+    return run,writes,states,mode,s
+
+
+@pytest.mark.parametrize("level,target", [("cheap",2),("normal",0),("dear",-2)])
+def test_steps_match_price_and_readback(curve,level,target):
+    run,writes,states,mode,s=curve
+    trace,hold,note=run(level)
+    assert not hold and trace["actual"]==trace["wanted"]==target
+    if target:
+        assert trace["sent"]==trace["confirmed"]==target
+    else:
+        assert "sent" not in trace and "confirmed" not in trace
+    run(level,60)
+    assert writes==([target] if target else [])
+
+
+def test_steps_interval_and_normal_to_high(curve):
+    run,writes,states,mode,s=curve
+    states[TARGET]["state"]="2"
+    assert run("normal")[0]["confirmed"]==0
+    trace,hold,note=run("dear",900)
+    assert hold and trace["wanted"]==-2 and trace["actual"]==0 and "15 min" in note
+    assert run("dear",1799)[1] and writes==[0]
+    assert run("dear",1800)[0]["confirmed"]==-2 and writes==[0,-2]
+
+
+def test_simulation_never_suppresses_activation(curve):
+    run,writes,states,mode,s=curve
+    mode["live"]=False
+    tr,held,_=run("dear")
+    assert tr["wanted"]==-2 and tr["actual"]==0 and not held
+    assert "sent" not in tr and "confirmed" not in tr and not writes
+    assert run("cheap",60)[1]
+    mode.update(live=True,revision="now-live")
+    assert run("dear",61)[0]["confirmed"]==-2 and writes==[-2]
+
+
+def test_no_retry_unconfirmed_or_external_change(curve,monkeypatch):
+    run,writes,states,mode,s=curve
+    monkeypatch.setattr(homeassistant,"set_number_once",lambda e,v:writes.append(v) or True)
+    trace,held,note=run("cheap")
+    assert trace["sent"]==2 and trace["actual"]==0 and "confirmed" not in trace and held
+    assert "Inväntar" in run("cheap",60)[2]
+    assert "avviker" in run("cheap",181)[2] and writes==[2]
+    states[TARGET]["state"]="2"
+    assert run("cheap",210)[0]["confirmed"]==2
+    states[TARGET]["state"]="1"
+    assert "avviker" in run("dear",2000)[2] and writes==[2]
+
+
+def test_no_false_ack_on_timeout(curve,monkeypatch):
+    run,writes,states,mode,s=curve
+    monkeypatch.setattr(homeassistant,"set_number_once",lambda e,v:False)
+    tr,hold,note=run("cheap")
+    assert hold and "kvittens" in note and "sent" not in tr and "confirmed" not in tr
+
+
+@pytest.mark.parametrize("strategy",["direct","mean","ew"])
+def test_missing_price_does_not_buy_heat(curve,strategy):
+    run,writes,states,mode,s=curve
+    s["strategy"]=strategy
+    assert run("missing",price=None)[1] and not writes
+
+
+def test_temperature_protection_precedes_price_timer(curve):
+    run,writes,states,mode,s=curve
+    run("cheap")
+    tr,hold,note=run("missing",60,price=None,guard="överhettningsskyddet",chosen=15)
+    assert not hold and tr["wanted"]==tr["confirmed"]==-5 and writes==[2,-5]
+
+
+def test_stale_rooms_and_bad_offset_never_write(curve):
+    run,writes,states,mode,s=curve
+    states[TARGET]["state"]="unavailable"
+    assert run("cheap")[1]
+    states[TARGET]["state"]="0"
+    states["sensor.a"]["state"]="unknown"
+    assert run("dear")[1] and not writes
+
+
+def test_direct_settings_and_upgrade(meter_page):
+    client,cfg,_=meter_page
+    mapped_profile(cfg)
+    api="/api/byn/heat"
+    view=client.get(api).json()
+    assert view["settings"]["strategy"]=="ew"
+    s=dict(view["settings"],strategy="direct",cheap_offset=3,normal_offset=1,dear_offset=-3,interval=40)
+    body=dict(revision=view["revision"],settings=s,degree_minutes="",compressor="sensor.my_frequency")
+    for invalid in [dict(interval=0),dict(interval=True),dict(dear_offset=-6),dict(cheap_offset=0),
+                    dict(normal_offset=.5),dict(cheap_offset=6),dict(strategy="other")]:
+        assert client.post(api,json=dict(body,settings=dict(s,**invalid))).status_code==400
+    assert client.post(api,json=body).status_code==200
+    assert client.get(api).json()["settings"]==s
+
+
+def test_mean_lock_never_increases_normal_when_price_rises(monkeypatch):
+    from datetime import datetime,timezone,timedelta
+    from gpm import GlobalPriorityManager
+    monkeypatch.setattr(GlobalPriorityManager,"_restore_compressor_lock",lambda self:None)
+    model=GlobalPriorityManager()
+    start=datetime.now(timezone.utc)
+    def run(level,mins):
+        return model.evaluate(dict(car_ids=[],temp_cheap=23,temp_expensive=20,
+            current_price=1.3,indoor_temp=21,outdoor_avg_5d=3,indoor_max=24,
+            now=start+timedelta(minutes=mins),byn_info=dict(strategy="mean",normal=21.5,price=1.3,level=level)))
+    assert run("normal",0)["pump_target_temp"]==21.5
+    assert run("dear",15)["pump_target_temp"]==21.5
+    assert run("dear",60)["pump_target_temp"]==20

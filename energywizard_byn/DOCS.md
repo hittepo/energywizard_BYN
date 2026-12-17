@@ -2,7 +2,21 @@
 
 Öppna **EnergyWizard BYN** i Home Assistant. Originalets app heter **EnergyWizard**. De har skilda datamappar och behöver inte dela inställningar eller historik. BYN startar alltid i skuggläge. Då kan du jämföra med befintlig styrning utan att BYN ändrar pumpen.
 
-## Luftfuktighet i BYN 1.6.0
+## F730 med valbara kurvsteg i 1.7.0
+
+Välj först en lokal prissensor, innegivare och kurvförskjutning under **Entiteter**. Öppna sedan **Värmepump → Värmeregler** i skuggläge. Befintliga profiler behåller sitt val av styrning.
+
+1. Välj **F730 · kurvsteg** för tre prisnivåer kring det tidsvägda dygnsmedlet. Gränserna ingår i de yttre nivåerna. Avståndet är från början 20 öre/kWh åt båda håll.
+2. Justera de tre förskjutningarna med plus och minus. Förslagen är +2, 0 och −2. De är absoluta värden på den valda förskjutningen, i hela steg från −5 till +5. Själva kurvnumret ändras aldrig.
+3. Välj minsta tid mellan prisändringar (1–240 minuter, från början 30). BYN väntar vid täta byten och räknar om med aktuellt pris när tiden har gått. Temperaturgränser, andra skydd och manuella val får gå före. Prisförslag pausas om pris, prisgränser eller aktuell innetemperatur saknas.
+4. **Prova ett elpris** visar enbart hur valda prisgränser och steg hänger ihop. Testpriset sparas aldrig. Spara värmereglerna för att använda inställningarna. Skuggläget är fortfarande på.
+5. **Kurvlabb** visar den senaste avläsningen för varje kvart. Lila visar önskat steg, blått visar återläst steg och en röd markering visar det senast skickade steget inom kvarten. Önskat kan skilja sig från prisplanen när skydd går in. Återläst är Home Assistants värde. Bekräftat visas först när återläsningen matchar ett skickat kommando. Det går att se ett återläst värde även i skuggläge. Ingen simulering räknas som leverans.
+
+Om kurvan avviker efter en bekräftad skrivning eller återläsning uteblir i tre minuter pausas vanliga kurvkommandon. Kontrollera entiteten och andra styrsystem. Växla till skuggläge och bekräfta aktiv styrning på nytt först när orsaken är åtgärdad. Den valbara värmespärren har en separat återställning.
+
+## Luftfuktighet
+
+I **F730 · kurvsteg** visas luftfuktigheten utan att ändra stegen. Kompenseringen nedan gäller lägena med temperaturmål.
 
 Öppna **Värmepump → Värmeregler → Luftfuktighet** i skuggläge. Fäll ut **Luftfuktighetsgivare**, sök på rum eller entitets-ID, markera en eller flera givare och välj **Spara värmeregler**. Du väljer fuktgivarna separat från temperaturgivarna. BYN visar bara sensorer som Home Assistant klassar som `humidity` med enheten `%`. Kontrollera att de mäter inomhusluft.
 
@@ -17,7 +31,7 @@ Om du aktiverar kompenseringen ökar påslaget från 0 °C vid 55 % till högst 
 Öppna **Värmepump → Värmeregler** i skuggläge. Vid uppgradering fortsätter EnergyWizards tidigare regler tills du sparar. Kontrollera alla fält vid första sparningen.
 
 - **EnergyWizard** väljer billiga kvartar genom prisrangordning. I gråzonen ligger föregående läge kvar.
-- **Dygnsmedel** använder tidsvägt medelpris för varje lokalt dygn. Standardavståndet är 20 öre/kWh åt båda håll. Lägre eller lika med den undre gränsen ger billigt, högre eller lika med den övre ger dyrt. Däremellan gäller normaltemperaturen. Vid ofullständigt dygn kan F730-flödets symmetriska låg- och högprisgränser ge dagens medel. Saknas prisunderlag används normalmålet och priset markeras som saknat. Övriga skydd kan fortfarande ändra börvärdet.
+- **Dygnsmedel** använder tidsvägt medelpris för varje lokalt dygn och tre temperaturmål. Standardavståndet är 20 öre/kWh åt båda håll. Lägre eller lika med den undre gränsen ger billigt, högre eller lika med den övre ger dyrt. Däremellan gäller normaltemperaturen. Vid ofullständigt dygn kan F730-flödets symmetriska låg- och högprisgränser ge dagens medel. Utan prisunderlag pausas kurvans prisändringar. Övriga skydd kan fortfarande ändra börvärdet.
 - **Kurvlabb** visar kvartspriser, färgade perioder, önskat och beräknat mål. Tryck på en kvart för att se varför målet ändrades. BYN sparar det senaste beslutet i varje kvart lokalt i tio dagar. Äldre mätvärden kan visas utan förklaring. Framtida mål är en prisplan. Vid spärr finns inget beräknat temperaturmål på kurvan.
 
 ### Temperaturstyrd värmespärr för F730
@@ -37,7 +51,7 @@ Funktionen är valfri. Välj rumsgivare, gradminuter, verklig kompressorfrekvens
 
 I översikten syns planens motivering, uppmätt eleffekt och det senaste loggade förslaget till kurvförskjutning. Under **Inställningar → Styrning → Skuggläge** ser du tidigare förslag. Tidsstämpeln gäller när förslaget loggades. Samma börvärde behöver inte loggas varje minut.
 
-BYN använder EnergyWizards lokala planerare och befintliga drivrutin för Home Assistant. Både skuggläge och aktiv styrning använder samma omräkning av planens måltemperatur. Standardinställningen är två steg per grad kring 20,5 °C, grundförskjutning 0 och gränser −5 till +5. Exempelvis ger 20 °C förslaget −1 och 22 °C ger +3. Det är ett förslag till förskjutning av värmekurvan, ingen garanti för en viss inomhustemperatur. Inga extra prisregler, tidsgränser eller temperaturvillkor från Node-RED används i BYN.
+I de två lägena med temperaturmål använder BYN EnergyWizards lokala planerare och omräkning från temperatur till steg. Standardinställningen är två steg per grad kring 20,5 °C, grundförskjutning 0 och gränser −5 till +5. Exempelvis ger 20 °C förslaget −1 och 22 °C ger +3. **F730 · kurvsteg** använder i stället direkt valda steg för prisnivåerna.
 
 1. Låt skuggläget vara på för att observera. BYN läser mätvärden och loggar förslag utan att styra pumpen.
 2. När du själv vill växla ansvarar du för att bara ett system styr. BYN kontrollerar eller ändrar inte Node-RED:s reglage. Om Node-RED levererar priser kan flödet fortsätta i sitt eget skuggläge.
